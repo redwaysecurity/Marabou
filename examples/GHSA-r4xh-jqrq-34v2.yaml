@@ -1,0 +1,59 @@
+# Vulnerable-function spec — smol-toml quadratic-time parse() from parseKey rescanning the document (GHSA-r4xh-jqrq-34v2)
+#
+# For every key and table-header line, parseKey looks for the dotted-key separator with
+# `str.indexOf('.', ptr)` over the WHOLE document and only then clamps the result to the
+# end of the line. A flat list of N dot-free `key = value` lines therefore costs O(N^2) on
+# default options with fully valid input (CWE-407). Fixed in 1.9.0.
+#   Advisory: https://github.com/advisories/GHSA-r4xh-jqrq-34v2
+
+- advisoryId: GHSA-r4xh-jqrq-34v2
+  aliases: []
+  package: smol-toml
+  versionRange: "<1.9.0"
+  vulnerableSymbol: "smol-toml parse() → struct parseKey — indexOf('.') scans to end of document on every key line, quadratic CPU DoS (CWE-407)"
+  description: |
+    `parseKey` runs once per key line and per table header. To split dotted
+    keys it searches for the next `.` starting at the current position, but
+    the haystack is the entire document, not the current line; when the key
+    has no dot, `indexOf` runs to the end of the input and the result is then
+    discarded by clamping to the line end. A document of N ordinary
+    `key = value` lines (or a repeated `[[a]]` table) with no dots costs N
+    scans of the remaining text: O(N^2). The advisory reports about 14 s for a
+    2.8 MB document and about a minute for 7 MB; the work is synchronous and
+    blocks the event loop. No option is involved and the input is valid TOML.
+
+    Verified in 1.6.1, `dist/struct.js:89-91` (bare keys):
+
+        // Normal raw key part consumption and validation
+        dot = str.indexOf('.', ptr);
+        let part = str.slice(ptr, dot < 0 || dot > endPtr ? endPtr : dot);
+
+    and `dist/struct.js:62-63` (quoted keys):
+
+        dot = str.indexOf('.', eos);
+        let strEnd = str.slice(eos, dot < 0 || dot > endPtr ? endPtr : dot);
+
+    The advisory's timings were not re-measured here. Note that a document
+    containing a `.` late in every scan window (for example float values) is
+    cheaper, so the worst case is dot-free input.
+
+    How to assess reachability: look for `parse(...)` from `smol-toml` on
+    attacker-influenced TOML (uploaded config, a manifest fetched from a
+    remote repository, a request body). smol-toml is usually a transitive
+    dev/tooling dependency — in the corpus it is installed only through `nx`
+    — where it reads the project's own configuration files; that use is not an
+    attack surface. `stringify` is not involved.
+
+    Fixed in smol-toml 1.9.0 (key parsing rewritten to be strictly linear).
+    Workaround on affected versions: cap the accepted document size.
+  apiPattern:
+    - "call <smol-toml>.parse"
+    - "call <smol-toml>.default.parse"
+  notes: >
+    EXPLOITABLE when attacker-influenced TOML of unbounded size reaches parse(): megabytes
+    of plain `key = value` lines stall the event loop for seconds to minutes. Availability
+    only. Taint CONFIRMS when user/network input reaches the parsed string; a document-size
+    cap is the practical mitigation and is not visible to the analysis, and tooling that
+    parses the project's own TOML files is not an attack surface. Distinct from
+    CVE-2026-85730 (infinite loop on an unterminated comment, fixed earlier in 1.7.1). Fix:
+    smol-toml >= 1.9.0.

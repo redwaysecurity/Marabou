@@ -1,0 +1,6 @@
+- advisoryId: CVE-2026-34043
+  aliases: [CVE-2026-34043]
+  package: serialize-javascript
+  versionRange: ">=5.0.0 <7.0.5"
+  vulnerableSymbol: "serialize-javascript"
+  apiPattern: ["call <serialize-javascript>", "call <serialize-javascript>.serialize", "call <serialize-javascript>.default"]

@@ -1,0 +1,33 @@
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { runReachability } from '../../src/reachability/index.js';
+
+/**
+ * Named / extracted event handler: `onChange={handleChange}` where handleChange
+ * reads `e.target.value` — the dominant modern-React shape. The typed value must
+ * reach the vulnerable `_.template` call and confirm.
+ */
+const fixture = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../fixtures/web-named-handler',
+);
+
+describe('named-handler taint (end-to-end with Jelly)', () => {
+  it(
+    'an extracted onChange handler reaches lodash.template',
+    async () => {
+      const report = await runReachability({
+        projectPath: fixture,
+        specsPath: path.join(fixture, 'spec.yaml'),
+        taint: true,
+        platform: 'web',
+      });
+      const f = report.findings.find((x) => x.package === 'lodash');
+      expect(f).toBeDefined();
+      expect(f!.taint?.status).toBe('reaches');
+      expect(f!.confirmed).toBe(true);
+    },
+    120_000,
+  );
+});

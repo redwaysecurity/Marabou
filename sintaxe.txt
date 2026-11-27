@@ -1,0 +1,612 @@
+==============================================================================
+ MARABOU — SINTAXE E OPÇÕES DE EXECUÇÃO
+==============================================================================
+
+Marabou é uma CLI de SCA baseada em alcançabilidade (reachability) para apps
+React Native (Hermes), analisados a partir do código-fonte.
+
+  Stage 1 (inventory)    : lockfile -> dependências -> cruzamento com OSV.dev
+  Stage 2 (reachability) : call graph via Jelly -> a função vulnerável é
+                           alcançável a partir do entry point do app?
+
+------------------------------------------------------------------------------
+ COMO INVOCAR
+------------------------------------------------------------------------------
+
+  # Em produção (após `npm run build`):
+  node dist/cli.js <comando> [opções]
+
+  # Se instalado globalmente (npm link / npm i -g):
+  marabou <comando> [opções]
+
+  # Direto do código-fonte, sem build (desenvolvimento):
+  npx tsx src/cli.ts <comando> [opções]
+
+  Nos exemplos abaixo usamos `marabou` por brevidade.
+
+
+==============================================================================
+ COMANDO RAIZ
+==============================================================================
+
+  marabou [opções globais] [comando]
+
+  Sem subcomando (ou com -h/--help), a aplicação exibe o banner + esta lista de
+  uso com exemplos. Em terminal largo o banner aparece em arte ASCII; em saída
+  redirecionada/estreita, em uma linha só (sem cores).
+
+OPÇÕES GLOBAIS
+  -V, --version          Mostra a versão e sai.
+  -v, --verbose          Logging verboso no stderr (default: false).
+  --no-progress          Desliga o indicador de progresso.
+  -h, --help             Mostra ajuda do comando.
+
+COMANDOS
+  inventory              Etapa 1 — inventário de dependências + OSV.
+  gen-specs              Gera um esqueleto de specs (YAML) a partir do lockfile + OSV.
+  reachability           Etapa 2 — análise de alcançabilidade + taint (data-flow).
+  serve                  Sobe o servidor HTTP + backend da UI web (plataforma).
+  help [comando]         Mostra ajuda de um comando específico.
+
+NOTAS
+  - Saída no STDOUT (redirecionável); logs de diagnóstico no STDERR.
+      * sem flags       -> JSON do relatório no stdout
+      * --summary       -> resumo colorido no stdout (NÃO imprime o JSON)
+      * -o <file>       -> JSON gravado no arquivo + resumo no stdout
+    (Ex.: redirecionar só o JSON: `marabou inventory ./app > report.json`.)
+  - A flag global -v/--verbose deve vir ANTES do subcomando.
+      Ex.: marabou -v inventory ./app
+  - Indicador de progresso (no STDERR, informando a fase atual):
+      * terminal (TTY)  -> spinner animado + barra determinística (ex.: OSV)
+      * não-TTY + -v    -> marcos de fase em texto plano ("→ ...")
+      * não-TTY         -> silencioso
+      * --no-progress   -> desligado
+    Não interfere no relatório (que sai no STDOUT).
+
+
+==============================================================================
+ COMANDO: inventory
+==============================================================================
+
+DESCRIÇÃO
+  Detecta e parseia o lockfile do projeto, normaliza TODAS as dependências
+  (diretas + transitivas) e cruza cada {nome, versão} com a base OSV.dev.
+  Suporta package-lock.json (npm v2/v3), npm-shrinkwrap.json, yarn.lock
+  (clássico v1 e Berry v2+) e pnpm-lock.yaml (v9 snapshots + v6/v5 inline;
+  seleciona o importer do sub-pacote em monorepo).
+  Um sub-pacote SEM lockfile próprio (<repo>/apps/web) sobe até o lockfile
+  ancestral mais próximo e passa o próprio caminho relativo como importer.
+  ALIASES npm (string-width-cjs@npm:string-width@^4.2.0) e MEMBROS DE WORKSPACE
+  (@acme/web@workspace:packages/web) são resolvidos, não pulados — pular era um
+  FALSO NEGATIVO do inventário, já que um CVE no pacote pulado (ou numa subárvore
+  só alcançável por ele) nunca era reportado. O OSV é consultado pelo nome REAL do
+  pacote, então uma dependência aliasada é checada pelo que ela de fato é.
+
+SINTAXE
+  marabou inventory [opções] <project-path>
+
+ARGUMENTOS
+  <project-path>         (obrigatório) Caminho do projeto-alvo. Deve conter um
+                         lockfile suportado.
+
+OPÇÕES
+  -o, --output <file>    Escreve o relatório JSON em <file> em vez do stdout.
+                         (Quando usado, o resumo legível é impresso no stdout.)
+  --no-osv               Pula o cruzamento com OSV (lista offline, sem rede).
+  --summary              Imprime um resumo legível e colorido (em vez do JSON).
+                         Cores só em terminal (TTY); respeita NO_COLOR/FORCE_COLOR.
+  -h, --help             Mostra a ajuda deste comando.
+
+CÓDIGOS DE SAÍDA
+  0   Sucesso.
+  1   Erro (lockfile ausente/malformado, OSV indisponível, etc.).
+
+EXEMPLOS
+  # Relatório JSON no stdout
+  marabou inventory ./meu-app
+
+  # Salvar o JSON em arquivo + resumo no stdout
+  marabou inventory ./meu-app -o inventory.json
+
+  # Apenas inventário, sem consultar OSV (offline)
+  marabou inventory ./meu-app --no-osv --summary
+
+  # Redirecionar somente o JSON para um arquivo
+  marabou inventory ./meu-app > inventory.json
+
+
+==============================================================================
+ COMANDO: gen-specs
+==============================================================================
+
+DESCRIÇÃO
+  Gera um ESQUELETO de arquivo de specs (YAML) a partir do lockfile + OSV.dev.
+  Pré-preenche tudo que dá para derivar (advisoryId, aliases/CVE, package,
+  versionRange, vulnerableSymbol) e deixa o apiPattern com um DEFAULT coarse
+  ("import <pkg>", que casa a importação do pacote). Você deve REFINAR cada
+  apiPattern para a função vulnerável específica (ex.: "call <lodash>.template")
+  antes de usar em produção. NÃO extrai a função vulnerável automaticamente.
+
+SINTAXE
+  marabou gen-specs [opções] <project-path>
+
+ARGUMENTOS
+  <project-path>         (obrigatório) Caminho do projeto-alvo (com lockfile).
+
+OPÇÕES
+  -o, --output <file>    Escreve o YAML em <file> em vez do stdout.
+  --direct-only          Inclui apenas dependências diretas.
+  --prod-only            Exclui dependências de desenvolvimento (dev).
+
+EXEMPLOS
+  # Gera o esqueleto e salva
+  marabou gen-specs ./meu-app -o specs.yaml
+
+  # Só deps diretas de produção, no stdout
+  marabou gen-specs ./meu-app --direct-only --prod-only
+
+  # Fluxo: gerar -> refinar apiPattern -> analisar
+  marabou gen-specs ./meu-app -o specs.yaml
+  #  (edite specs.yaml: troque "import <pkg>" pela função vulnerável)
+  marabou reachability ./meu-app --specs specs.yaml --summary
+
+
+==============================================================================
+ COMANDO: reachability
+==============================================================================
+
+DESCRIÇÃO
+  Determina se as funções vulneráveis (descritas num arquivo/diretório de specs)
+  são alcançáveis a partir dos pontos de entrada do app, E se input do usuário
+  alcança o argumento vulnerável (taint). Faz version-gating pelo lockfile, detecta
+  os entry points (React Native OU web — auto-detectado), invoca o Jelly (call graph
+  + pattern matching) e emite, por advisory, um veredito:
+  reachable | used-in-app | unknown | not-reachable, mais um status de taint.
+
+  Por PADRÃO analisa cada pacote vulnerável em um passe próprio, isolado e FORKADO
+  (per-package — casa com a web e limita a memória; requer node_modules). Taint e
+  interpretação aproximada (approx) também ligados por padrão. A saída padrão mostra
+  só as findings CONFIRMED-exploitable (use --all para ver todas).
+
+  PRÉ-REQUISITO: Jelly instalado (`npm install -D @cs-au-dk/jelly`). Não requer
+  GraalVM para o modo estático usado. Ver SETUP.md.
+
+SINTAXE
+  marabou reachability [opções] <project-path> --specs <arquivo-ou-diretório>
+
+ARGUMENTOS
+  <project-path>             (obrigatório) Caminho do projeto-alvo. Deve conter
+                             um lockfile suportado.
+
+OPÇÕES
+  --specs <path>             (obrigatório) Arquivo OU DIRETÓRIO de specs (YAML/JSON).
+                             Um diretório carrega todos os .yaml/.yml/.json nele.
+
+  --package-specs <nome...>  SELEÇÃO DE SPEC: roda só os specs cujo package casa com
+                             estes nomes. Aponte --specs para uma biblioteca de specs
+                             e escolha o(s) pacote(s) por nome. (Diferente de
+                             --analyze-packages, que define o ESCOPO de análise.)
+
+  --platform <rn|web>        Plataforma do app: rn (= react-native) | web.
+                             (default: auto-detecção pelas dependências.)
+
+  --entry <file...>          Entry point(s). (default: auto — RN AppRegistry.register*
+                             / Expo registerRootComponent; web createRoot/hydrateRoot;
+                             meta-frameworks Next/Remix/SvelteKit/Nuxt roteiam por arquivo;
+                             senão, fallback para o package.json "main" ou o arquivo
+                             que o "scripts.start" roda.)
+
+  ESCOPO DE ANÁLISE (precedência: analyze-packages > default)
+  (default, sem flags)       PER-PACKAGE: analisa CADA pacote vulnerável em um passe
+                             próprio, isolado e FORKADO. Casa com a web, limita a
+                             memória ao maior pacote e evita OOM. Requer node_modules.
+                             O escopo de cada pacote é o caminho de dependências de
+                             produção UNIDO ao fecho de chamadores (todo pacote que o
+                             alcança por dependências declaradas). Só o caminho não
+                             basta: o grafo guarda UM caminho por name@version (o mais
+                             curto), então um pacote também hoisted para dependência
+                             direta fica com "<app> -> pkg" e perde o intermediário —
+                             foi o caso de form-data, cujo chamador real (axios) saía
+                             do escopo e derrubava o veredito de reachable para
+                             used-in-app. Alargar o escopo só ADICIONA arestas, nunca
+                             cria um falso not-reachable.
+  --concurrency <n>          Per-package: máximo de análises simultâneas (default: AUTO,
+                             derivado de núcleos + RAM livre). Maior é mais rápido, mais memória.
+  --analyze-packages <pkg...> Passe ÚNICO; faz o Jelly descer só nesses pacotes.
+                             (NÃO filtra quais specs rodam — use --package-specs.)
+  --app-packages <pkg...>    CÓDIGO DO APP: trata estes pacotes como parte do app
+                             (micro-frontend cuja UI vem em pacotes privados). A
+                             closure do app desce neles, então o código é analisado
+                             e suas sources/sinks ficam visíveis ao taint. Aceita nome
+                             exato (@acme/ui) ou wildcard de escopo (@acme/*).
+  --timeout <segundos>       Timeout da análise do Jelly.
+  --max-indirections <n>     Limita o ponto-fixo de points-to do Jelly (menos memória).
+
+  APROXIMAÇÃO / TAINT (ligados por padrão)
+  --no-approx                Desliga a interpretação aproximada do Jelly. Approx
+                             EXECUTA os módulos para resolver requires/dispatch
+                             dinâmicos -> mais sites viram reachable (só ADICIONA
+                             arestas, nunca esconde caminho).
+                             Quando o approx NÃO consegue rodar (crash ou estouro do
+                             orçamento) a análise cai para um passe estático simples
+                             e AVISA EXPLICITAMENTE: o resumo da CLI mostra
+                             "approx FAILED -> fell back" e a web mostra a tag
+                             "Approx failed". Isso é necessário porque "approx: false"
+                             sozinho não distingue "não foi pedido" de "foi pedido e
+                             falhou" — dois runs pareceriam iguais com recall diferente.
+                             Um crash conhecido é TRATADO, não tolerado: o approx troca
+                             valores que não resolve por um Proxy universal; quando esse
+                             proxy chega ao resolvedor de módulos do Node como `parent`,
+                             o Node lê um `filename` truthy e não-string, passa pelo
+                             próprio guard e bate numa asserção nativa — abortando o
+                             processo, sem exceção capturável. O guard
+                             (runtime/approx-guard.cjs) converte isso em MODULE_NOT_FOUND,
+                             que o approx já sabe tratar. É injetado via NODE_OPTIONS
+                             porque o abort acontece nos processos FILHOS que o approx
+                             forka, fora do alcance do processo da análise.
+  --approx-timeout <seg>     Orçamento de tempo do passe --approx; passado disso, cai
+                             para um passe rápido e sound sem approx. Default 300s.
+  --no-taint                 Desliga o passe de fluxo de dados (taint). Taint roda por
+                             padrão e é o que CONFIRMA exploitabilidade; sem ele, nada
+                             é confirmado.
+  --no-network-sources       NÃO trata respostas de rede (fetch().json(), axios
+                             .data) como sources de taint. Ligadas por padrão (igual
+                             à UI web): os CVEs que consomem dado baixado (parsers,
+                             tar, form-data) têm exatamente essa forma. Desligar
+                             estreita o corte de confirmados.
+  --taint-backend <nome>     Motor de fluxo de valores do taint: "inhouse" (def-use em
+                             Babel, ~53x mais rápido) ou "jelly" (fixpoint Andersen
+                             in-process). Também via MARABOU_TAINT_BACKEND.
+                             O "inhouse" analisa SÓ o código do app, POR CONSTRUÇÃO —
+                             não consegue seguir fluxo para dentro de dependência. Por
+                             isso ele atende APENAS --taint-scope app-only; qualquer
+                             escopo mais profundo exige o "jelly".
+                             Como o escopo default é "auto" (profundo), um
+                             --taint-backend inhouse sozinho FALHA com erro. Combine:
+                                --taint-backend inhouse --taint-scope app-only
+                             A combinação impossível é ERRO, nunca substituição
+                             silenciosa: o usuário não pode ficar em dúvida sobre qual
+                             motor rodou.
+                             O call graph é SEMPRE do Jelly.
+  --taint-scope <escopo>     PROFUNDIDADE do fluxo de valores.
+                             "auto" (DEFAULT) desce no código das dependências. É a
+                             única profundidade que confirma um input atravessando uma
+                             dependência até uma chamada vulnerável DENTRO dela —
+                             app-only não enxerga essa classe por construção (fica em
+                             used-in-app, nunca confirmado).
+                             A lista de pacotes é DERIVADA da própria execução: os
+                             pacotes vulneráveis (pelos specs, com versão), os pacotes
+                             que CONTÊM os match sites, e os caminhos de dependência de
+                             produção desses pacotes. Nada é configurado à mão —
+                             "include-packages" é o nome antigo, mantido como ALIAS
+                             DEPRECIADO (parecia --analyze-packages, onde o usuário de
+                             fato passa uma lista; daí a renomeação).
+                             "app-only" desce só no código do app: bem mais barato (é o
+                             único escopo que o backend in-house atende), mas cego para
+                             sinks dentro de dependências.
+                             "full" desce em TODAS as dependências — custo ilimitado.
+                             Custo do default profundo, medido em 2 apps reais:
+                             react_native_vuln 84s vs 88s app-only, web_spa 77s vs 87s, com
+                             vereditos e confirmed IDÊNTICOS. Escopos profundos forçam o
+                             backend jelly e exigem node_modules.
+                             Só ADICIONA "reaches", então nunca gera um falso "seguro".
+  --taint-strategy <como>    ONDE o passe de taint roda: "shared" (default — um único
+                             passe depois de todos os pacotes, sobre a UNIÃO dos
+                             escopos), "per-package" (um passe limitado dentro do fork
+                             de cada pacote) ou "fused" (o Jelly roda IN-PROCESS e um
+                             único ponto-fixo alimenta call graph, matches E fluxo de
+                             valores).
+                             MEDIDO em 5 apps reais (com approx ligado): nenhuma
+                             estratégia encontrou uma finding exploitable que outra
+                             tenha perdido. "fused" é mais rápido em closures pequenas
+                             (-11% a -24%) e MUITO mais lento em grandes (+143% num app
+                             RN de 1430 dependências); no OWASP Juice Shop o worker
+                             ESTOUROU A MEMÓRIA e perdeu um pacote inteiro, num app que
+                             o default terminou com folga. Mantenha o default.
+
+  APRESENTAÇÃO / SAÍDA
+  --all                      Mostra TODAS as findings. Por padrão só as CONFIRMED-
+                             exploitable (reachable + input alcança o sink) aparecem.
+  --context <n>              Linhas de contexto em torno de cada call site (cada lado).
+                             Default 7. Trechos de bibliotecas MINIFICADAS são
+                             desminificados (beautified) para ficarem legíveis.
+  -o, --output <file>        Escreve o JSON em <file> (o resumo legível vai para o stdout).
+  --summary                  Resumo colorido legível (em vez do JSON), com o caminho
+                             entry -> call site. Respeita NO_COLOR/FORCE_COLOR.
+  --jelly-bin <path>         Caminho explícito do binário do Jelly.
+                             (default: JELLY_BIN, depois node_modules, depois PATH.)
+  -h, --help                 Mostra a ajuda deste comando.
+
+CÓDIGOS DE SAÍDA
+  0   Sucesso, nenhuma finding CONFIRMED-exploitable.
+  1   Erro (specs inválidas, lockfile/entry point ausente, Jelly não instalado).
+  3   Sucesso, mas há ao menos uma finding CONFIRMED-exploitable (input do usuário
+      alcança um sink que roda no app). Útil para fazer o CI falhar.
+
+TAINT (fluxo de dados — ligado por padrão)
+  Após os vereditos, o taint responde: "input do usuário ALCANÇA o argumento
+  vulnerável?" Status por finding (só AUMENTA a confiança, nunca rebaixa o veredito):
+    reaches   Existe caminho de uma source de input até o argumento do sink.
+    no-path   Há sources, mas nenhuma alcança o sink. NÃO é prova de segurança.
+    unknown   Sem source, sink não resolvido, ou o passe falhou. Nunca "seguro".
+
+  CONFIRMED-exploitable = taint 'reaches' E veredito reachable/used-in-app. É o corte
+  padrão (CLI + web); --all revela o resto.
+
+  MOTOR: o grafo de fluxo do taint é montado pelo motor que o ESCOPO permite. O
+  motor IN-HOUSE (def-use em Babel, ~53x mais rápido) analisa só o código do app,
+  então atende apenas --taint-scope app-only; qualquer escopo mais profundo usa o
+  fixpoint Andersen in-process do Jelly. Como o escopo default é "auto", o Jelly é
+  o caminho comum e o in-house é o opt-down. O 1º passe (call graph + matches, que
+  decide o veredito) é SEMPRE Jelly.
+
+VEREDITOS (escala de confiança)
+  ATENÇÃO: o exit 3 NÃO depende do veredito, e sim do corte CONFIRMED
+  (taint alcança E o veredito é reachable OU used-in-app). Um finding reachable
+  cujo argumento NÃO recebe input do usuário sai com exit 0 — verificado: um app
+  com 19 reachable e 0 confirmed sai 0; outro com 1 confirmed sai 3.
+
+  reachable       Caminho estático completo entry -> call site (PROVADO). Acompanha
+                  o caminho de evidência. Parte do caminho pode vir de um MODELO DE
+                  FRAMEWORK (ver abaixo) — quando vier, a razão do finding diz isso.
+  used-in-app     A API vulnerável é chamada no código-fonte do SEU app, mas o
+                  caminho a partir do entry não pôde ser traçado (mediação do
+                  framework — ex.: onPress/render do React). O código vai no bundle
+                  e roda quando o framework o invoca. Mostra o call site.
+                  CONTA para o corte CONFIRMED igual ao reachable — se o taint
+                  alcançar, gera exit 3. Não é enfraquecido pelo modo app-only.
+
+  unknown         Ambiguidade (dispatch dinâmico, require dinâmico, eval,
+                  fronteira JS<->nativo) OU o pacote está carregado mas o pattern
+                  não casou. NUNCA é tratado como "seguro".
+  not-reachable   A API vulnerável só aparece em código de DEPENDÊNCIA não
+                  alcançável (ou o pacote nem é carregado) E sem construções
+                  dinâmicas. (Apoia-se no call graph do Jelly, unsound — redução
+                  de ruído, não garantia.)
+
+MODELOS DE FRAMEWORK (arestas sintéticas no call graph)
+  Um handler de React Native nunca é chamado pelo JavaScript — o runtime o invoca
+  atravessando a fronteira JSI. O call graph do Jelly não tem essa aresta, o BFS
+  para, e o finding cai em used-in-app. Medido numa fixture mínima: a cadeia
+  entry -> onChangeText quebra em TRÊS pontos (o import do módulo, o provider do
+  registerComponent e o atributo JSX) e o --approx não liga NENHUM deles.
+  O registro declarativo (src/reachability/framework/registry.ts) repõe apenas as
+  arestas que o contrato do framework garante, com três gatilhos:
+    - atributo JSX          (onPress, onChangeText, onMessage, onClick, onSubmit, ...)
+                            Um atributo pode ter modelos diferentes por ELEMENTO: em
+                            React DOM eles só valem em tag minuscula (elemento nativo
+                            que o React renderiza), nunca em <MeuComponente onClick=...>,
+                            onde a prop pode simplesmente ser ignorada. Alguns exigem
+                            PROVENIÊNCIA do elemento: <TextInput onBlur=...> só gera
+                            aresta se TextInput vier mesmo de 'react-native'; o wrapper
+                            do próprio app com o mesmo nome de prop NÃO gera (esse caso
+                            fica para a prova estrutural de repasse de prop).
+    - prop de COMPONENTE DO APP — sem nome em registry algum (onTap, onDismiss...).
+      A aresta só nasce se o componente estiver no código analisado E a prova for
+      estrutural: ele CHAMA a prop, ou a repassa para um atributo já modelado
+      (<TextInput onChangeText={onTextChange}>), ou para outro componente local
+      cuja prop também se prove (profundidade limitada; ciclo termina como NÃO
+      provado). Prop só guardada num objeto, ou componente fora do código
+      analisado: NENHUMA aresta. Medido: 43 de 209 candidatos provados (~21%).
+      É o único modelo sem metadata — vale para qualquer framework de uma vez.
+    - propriedade de OBJETO DE OPÇÕES (useQuery({queryFn}), useMutation({...})).
+    - chamada de registro   (AppRegistry.registerComponent, registerRootComponent)
+    - default export do arquivo de ENTRY — vale para arquivos de ROTA (Next/Remix/
+      SvelteKit/Nuxt renderam o default export da rota) e para o Expo managed workflow, em que
+      o app não registra nada (o main aponta para node_modules/expo/AppEntry.js) e
+      o componente raiz ficaria sem chamador, orfanando todo handler abaixo dele.
+  É sound: só ADICIONA alcançabilidade, então nunca cria um falso not-reachable.
+  Nada é inferido por nome — cada entrada cita a garantia documentada, o gatilho
+  JSX só vale dentro de um elemento JSX (um objeto { onPress: fn } não é prop), e
+  um handler que não resolve para uma definição não gera aresta.
+  Frameworks modelados hoje (17 / 68 contratos): React Native, Expo, React DOM,
+  Formik, Redux, React Navigation, react-hook-form, TanStack Query, Apollo, tRPC,
+  Radix UI e os listeners/componentes de plataforma RN (Linking, Firebase
+  messaging, expo-notifications, react-native-camera, vision-camera).
+  Tudo alem de um atributo JSX e preso por PROVENIENCIA, nunca pelo nome:
+    - do RECEPTOR   store.subscribe so vale se `store` vier de createStore/
+                    configureStore do redux (inclusive atravessando 1 import).
+                    Receptor de origem desconhecida (`navigation` vindo por prop)
+                    NAO gera aresta. Medido: 54 chamadas .subscribe( no corpus,
+                    ZERO atribuicoes falsas (todas eram RxJS).
+    - da RAIZ da cadeia  trpc.<router>.<proc>.useMutation({onSuccess}) — os
+                    segmentos do meio so existem nos tipos, entao a prova e o que
+                    `trpc` e. Resolve tambem pacote interno de monorepo.
+    - por DEPENDENCIA declarada  um contrato que cita react-native so fala de um
+                    projeto que TEM react-native. Medido: um app Next.js sem RN
+                    gerava 59 arestas citando a doc do React Native porque
+                    onValueChange tambem e prop do Radix Select.
+  Objeto de OPCOES: useQuery({queryFn}) / useMutation({mutationFn, onSuccess}).
+  E onde esta o volume — so o TanStack Query da ~600 sites no corpus. onSuccess/
+  onError/onSettled valem SO em useMutation: a v5 removeu do useQuery.
+  Medido em 4 apps RN: used-in-app -> 0 nos dois cuja forma se encaixa (1->0 e
+  24->0), confirmed INALTERADO em todos. Com React DOM/Formik os apps web saíram
+  de ZERO arestas para 86 (Next.js) e 26 (SPA), e a fixture web-formik passou de
+  used-in-app para reachable com confirmed INALTERADO — a garantia de precisão:
+  um modelo que inventasse alcançabilidade apareceria como confirmed NOVO.
+
+EXEMPLOS
+  # Auto-detecção de entry point + resumo (só CONFIRMED-exploitable)
+  marabou reachability ./meu-app --specs specs.yaml --summary
+
+  # Mostrar TODAS as findings, não só as confirmadas
+  marabou reachability ./meu-app --specs specs.yaml --all --summary
+
+  # Apontar --specs para a biblioteca inteira e escolher pacotes por nome
+  marabou reachability ./meu-app --specs examples/ --package-specs lodash axios
+
+  # App web + micro-frontend (a UI vem em pacotes privados)
+  marabou reachability ./meu-app --platform web --specs specs.yaml \
+      --app-packages "@acme/*"
+
+  # Salvar JSON, com timeout e binário do Jelly explícito
+  marabou reachability ./meu-app --specs specs.yaml \
+      --jelly-bin ./node_modules/@cs-au-dk/jelly/lib/main.js \
+      --timeout 600 -o reach.json
+
+
+==============================================================================
+ COMANDO: serve
+==============================================================================
+
+DESCRIÇÃO
+  Sobe o servidor HTTP + backend da UI web (plataforma): inventário, seleção de
+  candidatos, análise per-package (deep-analyze), triage/VEX e a biblioteca global
+  de specs. Persiste em Postgres.
+
+SINTAXE
+  marabou serve [opções]
+
+OPÇÕES
+  --port <n>                 Porta (default 4000).
+  --host <host>              Host de bind (default 127.0.0.1).
+  --database-url <url>       String de conexão Postgres (ou a env DATABASE_URL).
+  --specs-dir <dir>          Diretório de specs curados (.yaml/.yml/.json); semeia a
+                             biblioteca global na primeira subida. Ou MARABOU_SPECS_DIR.
+  --concurrency <n>          Máx. de análises per-package simultâneas (default 1).
+
+  Em vez de rodar `serve` na mão, prefira o script que sobe Postgres + migrações +
+  build da web + servidor (config lida do arquivo .env — ver SETUP.md):
+      scripts/marabou.sh up        # sobe tudo
+      scripts/marabou.sh restart   # reinicia o servidor (mantém o Postgres)
+      scripts/marabou.sh status | logs | down [--all]
+
+
+==============================================================================
+ VARIÁVEIS DE AMBIENTE
+==============================================================================
+
+  JELLY_BIN                  Caminho do binário/launcher do Jelly. Usado pelo
+                             comando `reachability` quando --jelly-bin não é
+                             passado (tem prioridade sobre node_modules/PATH).
+
+  MARABOU_TAINT_BACKEND      Motor de fluxo de valores do taint: inhouse | jelly.
+                               Equivale ao flag --taint-backend. O motor efetivo segue
+                               o ESCOPO: inhouse só atende --taint-scope app-only e,
+                               como o escopo default é "auto", o jelly é o caminho
+                               comum. Pedir inhouse com escopo profundo é ERRO.
+
+  MARABOU_MAX_OLD_SPACE_MB   Teto de heap (em MB) de CADA worker de análise. O passe
+                             de taint roda DENTRO do worker, então estourar o teto do
+                             V8 aborta o worker inteiro ("Reached heap limit" ->
+                             SIGABRT -> "exited without a result"), não gera resultado
+                             parcial. O default do Node é derivado do host (~4 GB numa
+                             máquina de 16 GB) e NÃO basta para um app grande. Lido do
+                             ambiente OU do .env do projeto, nas DUAS superfícies; a
+                             CLI se RE-EXECUTA com o flag quando o teto ainda não vale
+                             (um processo não consegue aumentar o próprio heap depois
+                             de iniciado). A auto-concorrência orça teto x1.25 por
+                             worker, então AUMENTAR o teto REDUZ a concorrência — de
+                             propósito, para não trocar um abort diagnosticável por um
+                             OOM kill do sistema operacional. Ver SETUP.md.
+
+  MARABOU_CONCURRENCY        Máx. de análises per-package simultâneas (equivale a
+                             --concurrency). Sem ele, AUTO a partir de núcleos + RAM.
+
+  NODE_OPTIONS=--max-old-space-size=8192
+                             Heap do processo FILHO do Jelly (o adapter já injeta
+                             8192 quando NODE_OPTIONS não traz um valor). Distinto do
+                             MARABOU_MAX_OLD_SPACE_MB acima, que é o teto do WORKER.
+                             Ver SETUP.md.
+
+  DIAGNÓSTICO / MEDIÇÃO (desligados por padrão; nada muda sem a variável)
+
+  MARABOU_TIMING=1           Imprime no stderr o tempo de cada fase da análise. Foi o
+                             que revelou que o passe de taint era ~90% do custo.
+  MARABOU_DEBUG_UNRESOLVED=1 Detalha no stderr cada source detectada que NÃO mapeou
+                             para uma variável do grafo de fluxo (file:line:name) —
+                             a matéria-prima para fechar lacunas de recall. O total
+                             já sai sempre em `sourcesUnresolved`.
+  MARABOU_JELLY_DIAG=<dir>   Faz cada execução do Jelly emitir o próprio JSON de
+                             diagnóstico (--diagnostics-json) em <dir>: tempos por
+                             fase e as métricas do approx (tempo, módulos executados,
+                             funções force-executadas, contagem de hints). O arquivo
+                             é nomeado pelo diretório de scratch da execução, então
+                             sobrevive à limpeza dele.
+  MARABOU_CPU_PROF=1         Só afeta o guard do approx (runtime/approx-guard.cjs):
+                             faz o filho do approx sair por process.exit no SIGTERM,
+                             para que um --cpu-prof chegue a GRAVAR o perfil. Com o
+                             handler padrão do Node o processo morre sem escrever o
+                             .cpuprofile — ou seja, justamente o processo que se quer
+                             medir nunca produziria arquivo.
+
+  PLATAFORMA (serve)
+
+  DATABASE_URL               (serve) String de conexão Postgres da plataforma.
+                             Ex.: postgres://marabou:marabou@localhost:5432/marabou
+  MARABOU_SPECS_DIR          (serve) Diretório de specs que semeia a biblioteca global.
+  MARABOU_OSV_CACHE_TTL_HOURS (serve) TTL do cache OSV em horas (default 24).
+  PORT / HOST                (serve) Porta/host, se não passados por flag.
+
+  Na plataforma, essas variáveis vêm de um arquivo .env na raiz (copie .env.example),
+  lido tanto pelo docker-compose quanto pelo scripts/marabou.sh — ver SETUP.md.
+
+
+==============================================================================
+ FORMATO DO ARQUIVO DE SPECS (usado por --specs)
+==============================================================================
+
+  Lista (YAML ou JSON) de entradas. Campos por entrada:
+
+    advisoryId      (obrigatório) Id do advisory (GHSA/OSV). É o id da finding.
+    package         (obrigatório) Nome do pacote npm.
+    versionRange    (obrigatório) Range semver das versões AFETADAS. A spec só
+                    é aplicada se a versão instalada satisfizer o range.
+    apiPattern      (obrigatório) Padrão de access-path do Jelly identificando a
+                    API vulnerável. String única ou lista (qualquer match conta).
+    aliases         (opcional) Lista de CVEs/aliases. Default: [].
+    vulnerableSymbol(opcional) Descrição legível do símbolo vulnerável.
+    description     (opcional) Prosa rica do advisory (CVE completo); mostrada
+                    verbatim no card de inspect. Puramente informativa.
+    notes           (opcional) Notas livres.
+    sources         (opcional, taint) Overrides de source de input do usuário
+                    (fixa uma origem por identifier/file/line), além da taxonomia.
+    sinkAliases     (opcional, taint) Métodos-wrapper do app que encaminham input
+                    para a API vulnerável — ex.: [{ method: GET, arg: 0, receiver: Api }]
+                    para Api(base).GET(url). Ancora um sink extra na chamada do wrapper.
+    returnedSinks   (opcional, taint) Hooks/factories cujo VALOR RETORNADO é o callable
+                    vulnerável — ex.: [{ factory: useNavigate, arg: 0 }] para
+                    `const nav = useNavigate(); nav(input)`. Ancora o sink na chamada
+                    do binding retornado (o match do Jelly cai no useNavigate(), que
+                    não recebe o argumento). Genérico para qualquer factory->callable.
+
+  DSL do apiPattern (Jelly access-path):
+    call <pkg>.membro     -> chamada a um membro do pacote   (ex.: call <lodash>.template)
+    call <pkg>            -> chamada ao default export (função) (ex.: call <minimist>)
+    read  <pkg>.membro    -> leitura de propriedade
+    write <pkg>.membro    -> escrita de propriedade
+    import <pkg>          -> importação do pacote
+    component <pkg>.x     -> componente
+    (<pkg> é um glob do nome do pacote — a access-path de import.)
+
+  EXEMPLO (YAML):
+    - advisoryId: GHSA-35jh-r3h4-6jhm
+      aliases: [CVE-2021-23337]
+      package: lodash
+      versionRange: "<4.17.21"
+      vulnerableSymbol: "_.template"
+      apiPattern: "call <lodash>.template"
+
+    - advisoryId: GHSA-vh95-rmgr-6w4m
+      aliases: [CVE-2020-7598]
+      package: minimist
+      versionRange: "<1.2.3"
+      apiPattern: "call <minimist>"
+
+  Specs de exemplo curados (um por CVE, incl. sinkAliases/returnedSinks) estão em:
+    examples/*.yaml
+  Aponte --specs para o diretório inteiro e use --package-specs para escolher.
+
+
+==============================================================================
+ FLUXO RECOMENDADO
+==============================================================================
+
+  1) marabou inventory ./app --summary
+       -> descobre QUAIS bibliotecas têm CVE (nível lockfile).
+
+  2) Cure um specs.yaml com as funções vulneráveis dos CVEs relevantes.
+
+  3) marabou reachability ./app --specs specs.yaml --summary
+       -> descobre se a função vulnerável é ALCANÇÁVEL a partir do app.
+==============================================================================

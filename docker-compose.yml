@@ -1,0 +1,29 @@
+services:
+  db:
+    image: postgres:16
+    container_name: marabou-db
+    restart: unless-stopped
+    # Values come from the repo-root .env (compose auto-loads it), falling back to
+    # `marabou` so a bare `docker compose up` still works without a .env. Keep these
+    # in sync with scripts/marabou.sh, which reads the SAME .env.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-marabou}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-marabou}
+      POSTGRES_DB: ${POSTGRES_DB:-marabou}
+    ports:
+      - '5432:5432'
+    volumes:
+      - marabou-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-marabou}']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  marabou-pgdata:
+    # Pin the volume NAME explicitly so it never depends on the compose project
+    # dir, and so the host-network fallback in scripts/marabou.sh can mount the
+    # exact same volume (DB_VOLUME). A fallback on a different/anonymous volume is
+    # what silently wiped the database.
+    name: marabou_marabou-pgdata

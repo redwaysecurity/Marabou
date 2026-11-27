@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "approx_module_timeout_sec" integer;

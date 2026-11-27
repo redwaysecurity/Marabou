@@ -1,0 +1,1 @@
+ALTER TABLE "global_specs" ADD COLUMN "enabled" boolean DEFAULT true NOT NULL;

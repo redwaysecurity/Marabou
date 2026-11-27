@@ -1,0 +1,8 @@
+# Hermetic fixture spec — image-size unbounded read on a crafted image (CVE-2025-71329 family)
+- advisoryId: TEST-image-size-typedarray
+  package: image-size
+  versionRange: "<2.0.3"
+  vulnerableSymbol: "imageSize(buffer) — parses an attacker-controlled image buffer"
+  apiPattern:
+    - "call <image-size>.imageSize"
+    - "call <image-size>.default"

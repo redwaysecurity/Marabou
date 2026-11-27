@@ -1,0 +1,8 @@
+- advisoryId: GHSA-v9jr-rg53-9pgp
+  aliases: [CVE-2026-41238]
+  package: dompurify
+  versionRange: ">=3.0.1 <3.4.0"
+  vulnerableSymbol: "DOMPurify.sanitize() default config"
+  apiPattern:
+    - "call <dompurify>.sanitize"
+    - "call <dompurify>.default.sanitize"

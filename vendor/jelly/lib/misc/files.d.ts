@@ -1,0 +1,14 @@
+import { FilePath, Location } from "./util";
+import { GlobalState } from "../analysis/globalstate";
+export declare function expand(paths: Array<string> | string): Array<string>;
+export declare function isShebang(path: string): boolean;
+export declare function isLocalRequire(str: string): boolean;
+export declare function isAbsoluteModuleName(str: string): boolean;
+export declare function packageNameOfSpecifier(str: string): string;
+export declare function resolveModule(mode: "commonjs" | "module", str: string, file: FilePath, a: GlobalState): FilePath | undefined;
+export declare function autoDetectBaseDir(paths: Array<string>): boolean;
+export declare function codeFromLocation(loc: Location | null | undefined): string;
+export declare function writeStreamedStringify(value: any, fd: number, replacer?: ((key: string, value: any) => any) | (number | string)[] | null, space?: string | number): void;
+export declare function isFile(p: string): boolean;
+export declare function isDir(p: string): boolean;
+export declare function readJSON(p: string): unknown;

@@ -1,0 +1,8 @@
+- advisoryId: CVE-2020-8203
+  aliases: [CVE-2020-8203]
+  package: lodash
+  versionRange: ">=3.7.0 <4.17.19"
+  vulnerableSymbol: "_.set — prototype pollution via attacker-controlled path"
+  apiPattern:
+    - "call <lodash>.set"
+    - "call <lodash>.default.set"

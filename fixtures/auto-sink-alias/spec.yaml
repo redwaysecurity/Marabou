@@ -1,0 +1,11 @@
+# axios SSRF spec WITHOUT sinkAliases — a confirmation proves auto-detection.
+- advisoryId: GHSA-jr5f-v2jv-69x6
+  aliases: [CVE-2025-27152]
+  package: axios
+  versionRange: "<1.8.0"
+  vulnerableSymbol: "axios request — SSRF via absolute URL bypassing baseURL"
+  apiPattern:
+    - "call <axios>.create().get"
+    - "call <axios>.create().post"
+    - "call <axios>.get"
+    - "call <axios>.post"

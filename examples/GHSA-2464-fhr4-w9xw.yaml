@@ -1,0 +1,77 @@
+# Vulnerable-function spec — next Image Optimization RCE through sharp's bundled librsvg on SVG input (GHSA-2464-fhr4-w9xw)
+#
+# The Next.js Image Optimization API (/_next/image) decodes upstream images with
+# `sharp`, whose bundled librsvg has a memory-safety flaw (CVE-2026-96889; reliance
+# on a vulnerable component, CWE-1395). An unauthenticated request that makes the
+# optimizer process a crafted SVG can lead to remote code execution on glibc-based
+# Linux. Fixed in 15.5.28 / 16.4.1, which require sharp >= 0.35.5.
+#   Advisory: https://github.com/advisories/GHSA-2464-fhr4-w9xw
+
+- advisoryId: GHSA-2464-fhr4-w9xw
+  aliases: []
+  package: next
+  versionRange: ">=10.0.0 <15.5.28 || >=16.0.0 <16.4.1"
+  vulnerableSymbol: "Next.js Image Optimization API (/_next/image → image-optimizer.js → sharp) — RCE via librsvg flaw when an SVG is decoded (CWE-1395)"
+  description: |
+    A memory-related vulnerability in an upstream library used for Image
+    Optimization (librsvg, bundled in sharp's prebuilt libvips; CVE-2026-96889,
+    sharp advisory GHSA-wq5f-xc86-pv6w / CVE-2026-114111) can lead to remote
+    code execution when Next.js runs on glibc-based Linux. The endpoint is
+    unauthenticated.
+
+    Verified in 16.2.10 (`dist/server/image-optimizer.js`; the same code is in
+    16.1.4 at different line numbers). Next loads sharp lazily
+    (`getSharp`, line 197: `_sharp = require('sharp')`) and hands it the
+    upstream bytes in two places:
+
+        // detectContentType, lines 469-473: no magic number matched
+        format = (0, _detector.detector)(buffer);
+        if (!format && !skipMetadata) {
+            const sharp = getSharp(concurrency);
+            const meta = await sharp(buffer).metadata().catch((_)=>null);
+
+        // optimizeImage, lines 868-870
+        const sharp = getSharp(concurrency);
+        const transformer = sharp(buffer, { limitInputPixels, ... })
+
+    `imageOptimizer` (line 1086) rejects an upstream detected as SVG unless
+    `images.dangerouslyAllowSVG` is true, and SVG is otherwise passed through
+    untouched (it is a bypass type), so the two ways an SVG reaches librsvg are
+    the `sharp(buffer).metadata()` probe above, which runs BEFORE the SVG
+    rejection on input whose first bytes match no known signature, and any
+    content-type misdetection (see CVE-2026-119347). The advisory does not say
+    which of these it relies on; that part is not confirmed here.
+
+    The installed `next/package.json` declares the optimizer's decoder as
+    `optionalDependencies: { "sharp": "^0.34.5" }`, a range that can never
+    resolve to the fixed sharp 0.35.5, and the corpus apps have sharp 0.34.5
+    with `rsvg: 2.61.2`. The fixed Next.js releases raise that range.
+
+    Preconditions: the image optimizer must be in use (the default; it is off
+    with `images.unoptimized: true` or a custom `images.loader`), the server
+    must be self-hosted on glibc-based Linux with sharp installed, and the
+    attacker must get a crafted file fetched: a URL allowed by
+    `images.remotePatterns` / `images.domains` whose content they control, or a
+    local path (`images.localPatterns`, e.g. a user-upload directory served by
+    the app).
+
+    How to assess reachability: this is the framework's own HTTP endpoint;
+    no application import leads to it, and an app that never renders
+    `next/image` still serves `/_next/image`. Check `next.config.*` for the
+    `images` settings above and the installed sharp version
+    (`npm ls sharp`): the advisory's workaround is to make sure the sharp used
+    by Next.js is >= 0.35.5.
+
+    Fixed in next 15.5.28 and 16.4.1.
+  apiPattern:
+    - "import <next/*>"
+  notes: >
+    Framework-runtime advisory: /_next/image is served by the Next.js server and is
+    config-gated (images.unoptimized / images.loader), not import-gated, so the pattern is
+    the coarse import <next/*> used by the sibling image-optimizer spec CVE-2026-27980;
+    narrowing to next/image would be a false negative. No requiresFeature: none of the four
+    detectable conventions gates the optimizer. EXPLOITABLE when an attacker can make the
+    optimizer fetch a crafted SVG (an allow-listed remote host they control or an upload
+    served locally) on glibc Linux with sharp < 0.35.5. Taint cannot confirm it;
+    reachable/used-in-app is the signal. The sharp-side spec is CVE-2026-114111; the AVIF
+    sibling is GHSA-2xp9-vwfh-vxw4. Fix: next >= 15.5.28 / 16.4.1, or sharp >= 0.35.5.

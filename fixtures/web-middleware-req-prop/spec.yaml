@@ -1,0 +1,6 @@
+- advisoryId: CVE-2026-13311
+  aliases: [CVE-2026-13311]
+  package: shell-quote
+  versionRange: "<1.9.0"
+  vulnerableSymbol: "shell-quote.parse"
+  apiPattern: ["call <shell-quote>.parse", "call <shell-quote>.default.parse"]

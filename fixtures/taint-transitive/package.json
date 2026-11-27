@@ -1,0 +1,2 @@
+{ "name":"taint-transitive","version":"1.0.0","private":true,"main":"src/server.js",
+  "dependencies":{"express":"4.18.0","lodash":"4.17.20","wrapper-lib":"1.0.0"} }

@@ -1,0 +1,38 @@
+# Vulnerable-function spec — sharp inherited libvips image-decode vulnerabilities (GHSA-f88m-g3jw-g9cj)
+#
+# sharp < 0.35.0 bundles a libvips with several image-decode flaws (two rated High
+# on CVSSv4) in the GIF/TIFF/VIPS loaders — CVE-2026-33327, CVE-2026-33328,
+# CVE-2026-35590, CVE-2026-35591 (CWE-1395: reliance on a vulnerable component).
+# Triggered by DECODING an untrusted image through sharp. Fixed in 0.35.0 (libvips
+# 8.18.x). The vulnerable surface is the sharp() ingestion of attacker-supplied
+# image bytes/paths.
+#   Advisory: https://github.com/lovell/sharp/security/advisories/GHSA-f88m-g3jw-g9cj
+
+- advisoryId: GHSA-f88m-g3jw-g9cj
+  aliases: [CVE-2026-33327, CVE-2026-33328, CVE-2026-35590, CVE-2026-35591]
+  package: sharp
+  versionRange: "<0.35.0"
+  vulnerableSymbol: "sharp() image ingestion → libvips GIF/TIFF/VIPS decode flaws (CWE-1395)"
+  description: |
+    A number of vulnerabilities, two rated "High" severity using CVSSv4, were
+    discovered and fixed in the upstream libvips dependency bundled by sharp
+    (CVE-2026-33327, CVE-2026-33328, CVE-2026-35590, CVE-2026-35591).
+
+    Those processing untrusted input with versions of sharp prior to 0.35.0 are
+    affected. The flaws live in the GIF, TIFF and VIPS image loaders, so they are
+    reached when an attacker-supplied image is decoded through the sharp pipeline.
+
+    Patches: upgrade sharp to >= 0.35.0 (currently 0.35.3, providing libvips
+    8.18.3), or ensure a globally-installed libvips is >= 8.18.3.
+
+    Workaround: block the vulnerable loaders —
+    `sharp.block({ operation: ["VipsForeignLoadNsgif", "VipsForeignLoadTiff", "VipsForeignLoadVips"] });`
+  apiPattern:
+    - "call <sharp>"
+    - "call <sharp>.default"
+  notes: >
+    EXPLOITABLE when UNTRUSTED image data (an uploaded/fetched buffer or path) is
+    decoded by sharp — the bug is in libvips' GIF/TIFF/VIPS loaders. Taint
+    (--taint, with --network-sources for downloaded images) CONFIRMS when user
+    input reaches the sharp() argument. Fix: sharp >= 0.35.0. Interim: sharp.block()
+    the GIF/TIFF/VIPS loaders.

@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "app_packages" jsonb DEFAULT '[]'::jsonb NOT NULL;

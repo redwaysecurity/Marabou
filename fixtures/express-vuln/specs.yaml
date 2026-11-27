@@ -1,0 +1,15 @@
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  apiPattern: ["call <lodash>.template", "call <lodash>.default.template"]
+- advisoryId: GHSA-4w2v-q235-vp99
+  aliases: [CVE-2019-10742]
+  package: axios
+  versionRange: "<0.21.2"
+  apiPattern: ["call <axios>.get", "call <axios>.default.get"]
+- advisoryId: GHSA-8j8c-7jfh-h6hx
+  aliases: [CVE-2013-4660]
+  package: js-yaml
+  versionRange: "<3.13.1"
+  apiPattern: ["call <js-yaml>.load", "call <js-yaml>.default.load"]

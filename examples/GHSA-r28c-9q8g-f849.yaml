@@ -1,0 +1,24 @@
+# Vulnerable-function spec — PostCSS path traversal in previous-source-map loading (GHSA-r28c-9q8g-f849)
+#
+# lib/previous-map.js auto-detects the /*# sourceMappingURL=... */ comment and, unless the
+# caller passes map:false, loads that path from disk on every parse()/process() — allowing
+# traversal to an arbitrary .map file (CWE-22). Fixed in 8.5.18.
+#   Advisory: https://github.com/advisories/GHSA-r28c-9q8g-f849
+
+- advisoryId: GHSA-r28c-9q8g-f849
+  aliases: []
+  package: postcss
+  versionRange: "<8.5.18"
+  vulnerableSymbol: "postcss().process()/postcss.parse() — path traversal (CWE-22) auto-loading a previous source map"
+  apiPattern:
+    - "call <postcss>"
+    - "call <postcss>.parse"
+    - "call <postcss>().process"
+    - "call <postcss>.default"
+    - "call <postcss>.default.parse"
+  notes: >
+    EXPLOITABLE when the CSS TEXT is attacker-supplied. Same entry points and same triage as
+    CVE-2026-45623 — this is the follow-up that hardens the loader; an app on a version below
+    8.5.18 is exposed to this one even if it has the 8.5.12 fix. Mitigation without
+    upgrading: pass map:false. Taint CONFIRMS when user input reaches the processed CSS.
+    Fix: postcss >= 8.5.18.

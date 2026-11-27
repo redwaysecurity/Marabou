@@ -1,0 +1,68 @@
+# Vulnerable-function spec — next RCE in `use cache` functions returning typed arrays (GHSA-673q-mjm6-r5xr)
+#
+# In App Router applications with Cache Components, a `use cache` function that
+# returns multiple typed arrays can be abused for unauthenticated remote code
+# execution (deserialization of untrusted data, CWE-502). Fixed in 16.4.1; there
+# is no workaround.
+#   Advisory: https://github.com/advisories/GHSA-673q-mjm6-r5xr
+
+- advisoryId: GHSA-673q-mjm6-r5xr
+  aliases: []
+  package: next
+  versionRange: ">=16.0.0 <16.4.1"
+  vulnerableSymbol: "Next.js framework runtime — 'use cache' wrapper (use-cache-wrapper.js cache()) result (de)serialization with multiple typed arrays → RCE (CWE-502)"
+  description: |
+    A vulnerability in applications using the App Router with Cache Components
+    can lead to unauthenticated remote code execution. Per the advisory the
+    application needs a `use cache` function that returns multiple typed
+    arrays (`Uint8Array`, `Float32Array`, ...). There is no known workaround,
+    and the vendor asks everyone to upgrade even without such a function.
+
+    What was verified in 16.2.10: the `'use cache'` directive is compiled into
+    a call to `cache(kind, id, boundArgsLength, originalFn, args)` in
+    `dist/server/use-cache/use-cache-wrapper.js` (line 700). The function's
+    return value is serialized with React Flight
+    (`renderToReadableStream(resultPromise, clientReferenceManifest.clientModules, …)`,
+    line 593), stored as a byte stream in the cache handler / resume data
+    cache, and turned back into a value for every caller with
+
+        // lines 1481-1487
+        return (0, _client.createFromReadableStream)(stream, {
+            findSourceMapURL, serverConsumerManifest, temporaryReferences,
+            replayConsoleLogs, environmentName: 'Cache'
+        });
+
+    That serialize → store → deserialize round trip is where typed arrays are
+    encoded as binary chunks. The specific defect (how several typed arrays in
+    one result corrupt or confuse the decoded stream) could NOT be identified
+    from the installed build, and the fix commit (a4cea6a) was not inspected;
+    only the surrounding mechanism above is verified.
+
+    Preconditions: App Router; Cache Components / the `use cache` directive in
+    use (`cacheComponents: true` in `next.config`, default `false` in
+    `dist/server/config-shared.js`, or the older `experimental.useCache`); at
+    least one `'use cache'` function (or cached component) whose result
+    contains more than one typed array. The advisory describes no further
+    conditions, the attack is unauthenticated.
+
+    How to assess reachability: there is no importable call site; `'use cache'`
+    is a directive rewritten by the compiler, so Marabou cannot pattern on it.
+    Search the app (and any private UI packages) for the string `use cache`,
+    then check what those functions return: binary payloads such as image
+    bytes, embeddings, file contents or hashes returned as typed arrays are the
+    affected shape.
+
+    Fixed in next 16.4.1.
+  apiPattern:
+    - "import <next/*>"
+  requiresFeature: app-router
+  notes: >
+    Framework-runtime advisory with no importable surface: 'use cache' is a compiler
+    directive, which the import/call DSL cannot express, so the pattern is the coarse
+    import <next/*>. Gated on app-router because the advisory restricts it to App Router
+    with Cache Components; Cache Components itself is a next.config switch Marabou does not
+    detect, so it is not gated further. EXPLOITABLE when a 'use cache' function returns
+    multiple typed arrays. Taint cannot confirm it; reachable/used-in-app is the signal and
+    a grep for 'use cache' decides. The exact defect was not located in the installed
+    source. Distinct from CVE-2026-119349 (cache-key collision for binary ARGUMENTS) and
+    CVE-2026-119351 (root-param keying). Fix: next >= 16.4.1.

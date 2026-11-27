@@ -1,0 +1,85 @@
+# Vulnerable-function spec — react-router RSC mode CSRF bypass: action runs before the 400 response (GHSA-qwww-vcr4-c8h2)
+#
+# Follow-up to CVE-2026-22030 for the unstable RSC code paths: in RSC mode a
+# cross-origin mutation request is answered with 400, but an action can already
+# have executed by the time the CSRF check rejects it (CWE-352). Fixed in 7.18.2
+# and 8.3.0. No CVE assigned.
+#   Advisory: https://github.com/advisories/GHSA-qwww-vcr4-c8h2
+
+- advisoryId: GHSA-qwww-vcr4-c8h2
+  aliases: []
+  package: react-router
+  versionRange: ">=7.12.0 <7.18.2 || >=8.0.0 <8.3.0"
+  vulnerableSymbol: "unstable_matchRSCServerRequest() → generateRenderResponse() — throwIfPotentialCSRFAttack() runs inside the query callback, after action processing has started (CSRF, CWE-352)"
+  description: |
+    React Router 7.12.0 up to (not including) 7.18.2, and 8.0.0 up to (not
+    including) 8.3.0, has a CSRF bypass in the unstable RSC mode: a forged
+    cross-origin request receives a 400 response, yet the action it targets
+    is executed first. The advisory is a short follow-up to CVE-2026-22030
+    "to address related CSRF flows in unstable RSC code paths" and gives no
+    further technical detail. It only affects applications using the unstable
+    RSC APIs.
+
+    Verified in 7.17.0 (`dist/development/index-react-server.js`). The RSC
+    server entry `matchRSCServerRequest` (line 2686) delegates to
+    `generateRenderResponse` (line 2960), which starts the router query FIRST
+    and performs the origin check only inside the callback the query invokes
+    later:
+
+        const result = await ServerStorage.run(ctx, () =>
+          staticHandler.query(request, {
+            ...
+            async generateMiddlewareResponse(query) {
+              ...
+              if (isMutationMethod(request.method)) {
+                try {
+                  throwIfPotentialCSRFAttack(request.headers, allowedActionOrigins);
+                  ctx.runningAction = true;
+                  let result2 = await processServerAction(request, ...);
+
+    So the check guards `processServerAction` (React Server Actions) but sits
+    behind whatever `staticHandler.query` does with a mutation request before
+    and around that callback. This ordering matches the advisory title
+    ("action execution before 400 response"), but the precise flow the fix
+    changes (PRs #15353 / #15311, commits 7a71c72 and 8ebd5df) was NOT
+    verified — no fixed copy is installed to diff against. 7.14.0 has the
+    same structure with `request.method === "POST"` as the gate (line 2958).
+
+    The entry point is importable: `unstable_matchRSCServerRequest` is
+    exported from `react-router` under the `react-server` export condition
+    (`index-react-server.js`), and an RSC app calls it from its server entry.
+    The other RSC entry points (`unstable_routeRSCServerRequest`,
+    `unstable_RSCStaticRouter`, and from `react-router/dom`
+    `unstable_RSCHydratedRouter` / `unstable_createCallServer`) are listed as
+    well because their presence is what identifies an RSC-mode application.
+
+    How to assess reachability: the app must use the unstable RSC APIs and
+    define route `action`s or server actions (`"use server"`) that change
+    state under cookie authentication. `SameSite=Lax` cookies are not sent on
+    a cross-site POST, so the exposed apps are those with `SameSite=None`
+    cookies or a same-site attacker. Framework Mode without RSC is covered by
+    CVE-2026-22030 / CVE-2026-53663, not by this advisory.
+
+    Fixed in react-router 7.18.2 (7.x) and 8.3.0 (8.x).
+  apiPattern:
+    - "call <react-router>.unstable_matchRSCServerRequest"
+    - "read <react-router>.unstable_matchRSCServerRequest"
+    # RSC-mode markers: an app on the unstable RSC APIs wires these in its server and
+    # browser entries; any of them means the vulnerable server path is in play.
+    - "call <react-router>.unstable_routeRSCServerRequest"
+    - "read <react-router>.unstable_routeRSCServerRequest"
+    - "component <react-router>.unstable_RSCStaticRouter"
+    - "read <react-router>.unstable_RSCStaticRouter"
+    - "component <react-router/dom>.unstable_RSCHydratedRouter"
+    - "read <react-router/dom>.unstable_RSCHydratedRouter"
+    - "call <react-router/dom>.unstable_createCallServer"
+    - "read <react-router/dom>.unstable_createCallServer"
+  informational: true
+  notes: >
+    Matches the unstable RSC entry points; the flaw itself is the ORDER of the CSRF check
+    inside the framework's RSC request pipeline, so there is no tainted argument for the
+    taint pass to confirm — reachable/used-in-app is the signal. EXPLOITABLE only when the
+    app uses the unstable RSC APIs, has state-changing route actions / server actions, and
+    authenticates with cookies the browser sends cross-site. Apps not on the RSC APIs are
+    not affected (see CVE-2026-22030 and CVE-2026-53663 for Framework Mode). The exact code
+    change of the fix was not verified. Fix: react-router >= 7.18.2 (7.x) / >= 8.3.0 (8.x).

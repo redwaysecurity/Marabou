@@ -1,0 +1,65 @@
+import { ConstraintVar, ObjectPropertyVarObj } from "./constraintvars";
+import { ArrayToken, Token } from "./tokens";
+import { GlobalState } from "./globalstate";
+import { AccessPath } from "./accesspaths";
+import { Node } from "@babel/types";
+import { FragmentState, ListenerID, RepresentativeVar } from "./fragmentstate";
+import { TokenListener } from "./listeners";
+import Timer from "../misc/timer";
+import AnalysisDiagnostics from "./diagnostics";
+import { ConstraintVarProducer } from "./constraintvarproducer";
+import { FunctionInfo, ModuleInfo } from "./infos";
+export declare class AbortedException extends Error {
+}
+export type ListenerKey = {
+    l: TokenListener;
+    n?: Node;
+    t?: Token;
+    s?: string;
+};
+export type Phase = "Initializing" | "Analyzing" | "Escape patching" | "Approximate patching" | "Extra patching" | "Testing";
+export default class Solver {
+    readonly globalState: GlobalState;
+    readonly fragmentState: FragmentState;
+    get varProducer(): ConstraintVarProducer;
+    readonly unprocessedTokens: Map<RepresentativeVar, Array<Token> | Token>;
+    readonly listeners: Map<ListenerID, ListenerKey>;
+    readonly diagnostics: AnalysisDiagnostics;
+    readonly abort?: () => boolean;
+    propagationsThrottled: number;
+    postponedListenersProcessed: number;
+    phase: Phase | undefined;
+    readonly timer: Timer;
+    constructor(abort?: () => boolean);
+    updateDiagnostics(): void;
+    addTokenConstraint(t: Token, to: ConstraintVar | undefined): void;
+    private enqueueListenerCall;
+    private enqueueListenerCall2;
+    addToken(t: Token, toRep: RepresentativeVar): boolean;
+    private addTokens;
+    private tokenAdded;
+    addAccessPath(ap: AccessPath, to: ConstraintVar | undefined, node?: Node, encl?: FunctionInfo | ModuleInfo, subap?: AccessPath): void;
+    private printDiagnostics;
+    addSubsetConstraint(from: ConstraintVar | undefined, to: ConstraintVar | undefined): void;
+    addSubsetEdge(fromRep: RepresentativeVar, toRep: RepresentativeVar): void;
+    private checkListenerIDCollision;
+    private getListenerID;
+    addForAllTokensConstraint(v: ConstraintVar | undefined, key: TokenListener, opts: Node | Omit<ListenerKey, "l">, listener: (t: Token) => void): void;
+    private addForAllTokensConstraintPrivate;
+    private callTokenListener;
+    private callTokenListener2;
+    addForAllAncestorsConstraint(t: ObjectPropertyVarObj, key: TokenListener.READ_ANCESTORS | TokenListener.WRITE_ANCESTORS, opts: Omit<ListenerKey, "l" | "t">, listener: (ancestor: Token) => void): void;
+    addInherits(child: ObjectPropertyVarObj, parent: Token | ConstraintVar): void;
+    addForAllArrayEntriesConstraint(t: ArrayToken, key: TokenListener, n: Node, listener: (prop: string) => void): void;
+    private runArrayEntriesListener;
+    addArrayEntry(a: ArrayToken, prop: string): void;
+    addForAllObjectPropertiesConstraint(t: ObjectPropertyVarObj, key: TokenListener, n: Node, listener: (prop: string) => void): void;
+    private runObjectPropertiesListener;
+    addObjectProperty(a: ObjectPropertyVarObj, prop: string): void;
+    redirect(v: RepresentativeVar, rep: RepresentativeVar): void;
+    processTokens(v: RepresentativeVar): void;
+    incrementPropagations(): void;
+    isIgnoredVar(v: ConstraintVar): boolean;
+    propagate(phase: Phase): Promise<void>;
+    checkAbort(throttle?: boolean): Promise<void>;
+}

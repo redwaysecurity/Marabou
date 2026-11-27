@@ -1,0 +1,19 @@
+# Vulnerable-function spec — serialize-javascript RCE via RegExp.flags / Date (GHSA-5c6j-r48x-rmvq)
+#
+# serialize-javascript mishandles `RegExp.prototype.flags` / `Date.prototype.toISOString`
+# on crafted objects, so serializing attacker-controlled data yields output that executes
+# code when later deserialized/eval'd (CWE-94). Fixed in 7.0.3.
+#   Advisory: https://github.com/advisories/GHSA-5c6j-r48x-rmvq
+- advisoryId: GHSA-5c6j-r48x-rmvq
+  aliases: []
+  package: serialize-javascript
+  versionRange: "<7.0.3"
+  vulnerableSymbol: "serialize-javascript() — RCE via crafted RegExp.flags / Date.prototype.toISOString on a serialized object (CWE-94)"
+  apiPattern:
+    - "call <serialize-javascript>"
+    - "call <serialize-javascript>.serialize"
+    - "call <serialize-javascript>.default"
+  notes: >
+    EXPLOITABLE when the SERIALIZED object is attacker-controlled and the output is later
+    eval'd/hydrated (the common serialize-javascript use). Taint CONFIRMS when user input
+    reaches the serialized value. Fix: serialize-javascript >= 7.0.3.

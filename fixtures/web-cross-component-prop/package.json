@@ -1,0 +1,2 @@
+{ "name":"web-cross-component-prop","version":"1.0.0","private":true,
+  "dependencies":{"dompurify":"3.3.3","react":"18.2.0","react-dom":"18.2.0"} }

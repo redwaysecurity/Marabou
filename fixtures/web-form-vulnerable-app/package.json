@@ -1,0 +1,6 @@
+{
+  "name": "web-form-vulnerable-app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "lodash": "4.17.20", "react": "18.3.1", "react-dom": "18.3.1", "react-hook-form": "7.66.0" }
+}

@@ -1,0 +1,18 @@
+# Vulnerable-function spec — underscore unbounded recursion DoS (CVE-2026-27601)
+#
+# `_.flatten` and `_.isEqual` recurse without bound, so a deeply nested input stalls the
+# event loop / overflows the stack → DoS (CWE-674). Fixed in 1.13.8.
+#   Advisory: https://github.com/advisories/GHSA-qpx9-hpmf-5gmw
+- advisoryId: GHSA-qpx9-hpmf-5gmw
+  aliases: [CVE-2026-27601]
+  package: underscore
+  versionRange: "<1.13.8"
+  vulnerableSymbol: "underscore _.flatten()/_.isEqual() — unbounded recursion DoS on deeply nested input (CWE-674)"
+  apiPattern:
+    - "call <underscore>.flatten"
+    - "call <underscore>.isEqual"
+    - "call <underscore>.default.flatten"
+    - "call <underscore>.default.isEqual"
+  notes: >
+    EXPLOITABLE when a deeply nested array/object is attacker-controlled. Taint CONFIRMS
+    when user input reaches flatten()/isEqual(). Fix: underscore >= 1.13.8.

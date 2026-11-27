@@ -1,0 +1,6 @@
+- advisoryId: CVE-2026-45822
+  aliases: [CVE-2026-45822]
+  package: decode-uri-component
+  versionRange: "<0.5.0"
+  vulnerableSymbol: "decode-uri-component"
+  apiPattern: ["call <decode-uri-component>", "call <decode-uri-component>.default"]

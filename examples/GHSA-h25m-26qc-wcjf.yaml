@@ -1,0 +1,18 @@
+# Vulnerable-function spec — next (GHSA-h25m-26qc-wcjf)
+#
+# Next.js HTTP request deserialization can lead to DoS when using insecure React Server Components
+#   Advisory: https://github.com/advisories/GHSA-h25m-26qc-wcjf
+
+- advisoryId: GHSA-h25m-26qc-wcjf
+  aliases: []
+  package: next
+  versionRange: ">=13.0.0 <15.0.8 || >=15.1.1-canary.0 <15.1.12 || >=15.2.0-canary.0 <15.2.9 || >=15.3.0-canary.0 <15.3.9 || >=15.4.0-canary.0 <15.4.11 || >=15.5.1-canary.0 <15.5.10 || >=15.6.0-canary.0 <15.6.0-canary.61 || >=16.0.0-beta.0 <16.0.11 || >=16.1.0-canary.0 <16.1.5"
+  vulnerableSymbol: "Next.js framework runtime — Next.js HTTP request deserialization can lead to DoS when using insecure React Server Components"
+  apiPattern:
+    - "import <next/*>"
+  requiresFeature: app-router
+  notes: >
+    RSC deserialization DoS: a crafted request to any App Router Server Function endpoint →
+    CPU/OOM; pure server runtime. Exposed by the Next.js server runtime/config, not by
+    importing a next/* module → keep import <next/*> (informational); narrowing would risk a
+    false negative. Fix: upgrade Next.js per the advisory.

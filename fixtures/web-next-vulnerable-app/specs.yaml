@@ -1,0 +1,9 @@
+# Curated spec for the hermetic Next.js fixture: lodash.template reached by HTTP
+# request input in server route handlers.
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.template (command injection via template options)"
+  apiPattern: "call <lodash>.template"
+  notes: "Reached by req.query (pages API) and request.text() (app route)."

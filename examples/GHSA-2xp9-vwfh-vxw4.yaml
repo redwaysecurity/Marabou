@@ -1,0 +1,70 @@
+# Vulnerable-function spec — next Image Optimization RCE through sharp's bundled libheif on AVIF input (GHSA-2xp9-vwfh-vxw4)
+#
+# The Next.js Image Optimization API (/_next/image) decodes upstream images with
+# `sharp`, whose bundled libheif has memory-safety flaws (libheif
+# GHSA-g89c-p67h-r497; reliance on a vulnerable component, CWE-1395). An
+# unauthenticated request that makes the optimizer decode a crafted AVIF can lead
+# to remote code execution. Fixed in 15.5.24 / 16.3.3, which stop optimizing AVIF
+# input until a fixed sharp has propagated.
+#   Advisory: https://github.com/advisories/GHSA-2xp9-vwfh-vxw4
+
+- advisoryId: GHSA-2xp9-vwfh-vxw4
+  aliases: []
+  package: next
+  versionRange: ">=10.0.0 <15.5.24 || >=16.0.0 <16.3.3"
+  vulnerableSymbol: "Next.js Image Optimization API (/_next/image → image-optimizer.js → sharp) — RCE via libheif flaws when an AVIF is decoded (CWE-1395)"
+  description: |
+    A vulnerability in the libheif library used by `sharp`, which Next.js uses
+    for image optimization, can lead to remote code execution when AVIF files
+    are optimized (sharp advisory GHSA-rgj7-g3m4-5g8c / CVE-2026-114112). The
+    endpoint is unauthenticated. The fixed Next.js releases disable
+    optimization of AVIF input.
+
+    Verified in 16.2.10 (`dist/server/image-optimizer.js`; the same code is in
+    16.1.4 at different line numbers). AVIF is recognised by its `ftypavif`
+    signature (`detectContentType`, the byte table ending at line 373,
+    `return AVIF`) and, unlike SVG, is NOT rejected or bypassed: it falls
+    through `imageOptimizer` (line 1071) to `optimizeImage`, which decodes the
+    upstream bytes with sharp:
+
+        // lines 868-874
+        const sharp = getSharp(concurrency);
+        const transformer = sharp(buffer, {
+            limitInputPixels,
+            sequentialRead: sequentialRead ?? undefined
+        }).timeout({ seconds: timeoutInSeconds ?? 7 }).rotate();
+
+    Note the flaw is on the INPUT (decode) side: it does not depend on
+    `images.formats` containing `image/avif` (that setting only picks the
+    OUTPUT encoder, line 883 `transformer.avif(...)`). The corpus apps have
+    sharp 0.34.5 with `heif: 1.20.2` (fixed in libheif 1.23.2 / sharp 0.35.4),
+    and the installed `next/package.json` pins
+    `optionalDependencies: { "sharp": "^0.34.5" }`, which cannot resolve to a
+    fixed sharp.
+
+    Preconditions: the image optimizer must be in use (the default; off with
+    `images.unoptimized: true` or a custom `images.loader`), the server must be
+    self-hosted with sharp installed (the upstream RCE claim is for glibc-based
+    Linux), and the attacker must get a crafted AVIF fetched: a URL allowed by
+    `images.remotePatterns` / `images.domains` whose content they control, or a
+    local path such as a user-upload directory served by the app.
+
+    How to assess reachability: this is the framework's own HTTP endpoint; no
+    application import leads to it, and an app that never renders `next/image`
+    still serves `/_next/image`. Check `next.config.*` for the `images`
+    settings above and the installed sharp version (`npm ls sharp`).
+
+    Fixed in next 15.5.24 and 16.3.3.
+  apiPattern:
+    - "import <next/*>"
+  notes: >
+    Framework-runtime advisory: /_next/image is served by the Next.js server and is
+    config-gated (images.unoptimized / images.loader), not import-gated, so the pattern is
+    the coarse import <next/*> used by the sibling image-optimizer spec CVE-2026-27980;
+    narrowing to next/image would be a false negative. No requiresFeature: none of the four
+    detectable conventions gates the optimizer. EXPLOITABLE when an attacker can make the
+    optimizer fetch a crafted AVIF (an allow-listed remote host they control or an upload
+    served locally) with sharp < 0.35.4; images.formats does not matter, the bug is in
+    decoding the input. Taint cannot confirm it; reachable/used-in-app is the signal. The
+    sharp-side spec is CVE-2026-114112; the SVG sibling is GHSA-2464-fhr4-w9xw. Fix:
+    next >= 15.5.24 / 16.3.3, or sharp >= 0.35.4.

@@ -1,0 +1,18 @@
+# Vulnerable-function spec — next (GHSA-mwv6-3258-q52c)
+#
+# Next Vulnerable to Denial of Service with Server Components
+#   Advisory: https://github.com/advisories/GHSA-mwv6-3258-q52c
+
+- advisoryId: GHSA-mwv6-3258-q52c
+  aliases: []
+  package: next
+  versionRange: ">=13.3.0 <14.2.34 || >=15.0.0-canary.0 <15.0.6 || >=15.1.1-canary.0 <15.1.10 || >=15.2.0-canary.0 <15.2.7 || >=15.3.0-canary.0 <15.3.7 || >=15.4.0-canary.0 <15.4.9 || >=15.5.1-canary.0 <15.5.8 || >=15.6.0-canary.0 <15.6.0-canary.59 || >=16.0.0-beta.0 <16.0.9 || >=16.1.0-canary.0 <16.1.0-canary.17"
+  vulnerableSymbol: "Next.js framework runtime — Next Vulnerable to Denial of Service with Server Components"
+  apiPattern:
+    - "import <next/*>"
+  requiresFeature: app-router
+  notes: >
+    DoS with Server Components: a malicious request to any App Router endpoint hangs the
+    process; pure server runtime. Exposed by the Next.js server runtime/config, not by
+    importing a next/* module → keep import <next/*> (informational); narrowing would risk a
+    false negative. Fix: upgrade Next.js per the advisory.

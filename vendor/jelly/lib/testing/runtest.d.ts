@@ -1,0 +1,31 @@
+import { options } from "../options";
+import { FragmentState } from "../analysis/fragmentstate";
+import { Vulnerability } from "../typings/vulnerabilities";
+import "./compare";
+export declare function runTest(basedir: string, app: string | Array<string>, args: {
+    options?: Partial<typeof options>;
+    soundness?: string;
+    patterns?: Array<string>;
+    matches?: {
+        total: number;
+        low?: number;
+    };
+    functionInfos?: number;
+    moduleInfos?: number;
+    packageInfos?: number;
+    numberOfFunctionToFunctionEdges?: number;
+    numberOfCallToFunctionEdges?: number;
+    oneCalleeCalls?: number;
+    funFound?: number;
+    funTotal?: number;
+    callFound?: number;
+    callTotal?: number;
+    reachableFound?: number;
+    reachableTotal?: number;
+    apiUsageAccessPathPatternsAtNodes?: number;
+    vulnerabilities?: Array<Vulnerability>;
+    vulnerabilitiesMatches?: number;
+    hasEdges?: Array<[string, string]>;
+    containsTokens?: Array<[string, number]>;
+}): void;
+export declare function hasEdge(f: FragmentState, fromStr: string, toStr: string): boolean;

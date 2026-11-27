@@ -1,0 +1,31 @@
+node_modules/
+# Keep the hermetic fixture's vendored stand-in packages under version control.
+!fixtures/**/node_modules/
+dist/
+# ...except a fixture's vendored package, which ships compiled code under dist/ on purpose.
+!fixtures/**/node_modules/**/dist/
+*.log
+.DS_Store
+coverage/
+# Separate RN test apps that live inside this folder but have their own git repo.
+my-demo-app-rn
+# Stray CLI output artifacts.
+inventory.json
+# Runtime PID/logs from scripts/marabou.sh
+.marabou-run/
+# Local Postgres backups (pg_dump output from `marabou.sh db-backup`)
+backups/
+# Local environment config (DB credentials etc.) — keep the committed template.
+.env
+!.env.example
+# Local Claude Code settings (personal, not shared).
+.claude/settings.local.json
+# TS incremental build cache
+*.tsbuildinfo
+
+# Local diagnostic outputs (may contain client project paths / findings)
+diag*.txt
+
+# Referência interna gerada sob demanda (tabela de lacunas + PDF), não é documentação do projeto.
+marabou-gaps.pdf
+marabou-gaps.md

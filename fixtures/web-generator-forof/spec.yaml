@@ -1,0 +1,74 @@
+# Vulnerable-function spec — decode-uri-component exponential decode of malformed input (CVE-2026-45822)
+#
+# When the native decodeURIComponent() throws (malformed percent-encoding), the
+# package falls back to a custom decoder whose `decode()` loop re-splits the token
+# list at every index and recursively retries decodeURIComponent on each half — a
+# super-linear blow-up on a long run of invalid %XX bytes that stalls the event
+# loop (CWE-400/407). Fixed in 0.5.0, which replaces it with a linear UTF-8 scan.
+#   Advisory: https://github.com/advisories/GHSA-vcc3-ghjq-m6fr
+
+- advisoryId: GHSA-vcc3-ghjq-m6fr
+  aliases: [CVE-2026-45822]
+  package: decode-uri-component
+  versionRange: "<0.5.0"
+  vulnerableSymbol: "decodeUriComponent(encodedURI) — super-linear fallback decoder (decode/decodeComponents) on malformed percent-encoding (CWE-400/407)"
+  description: |
+    decode-uri-component before 0.5.0 lets a caller that controls the string
+    passed to `decodeUriComponent()` burn CPU and make the application
+    unresponsive. Availability only — no memory corruption, disclosure or code
+    execution.
+
+    The package exports exactly one function (the ESM default export in 0.4.x).
+    Verified in 0.4.1 (`index.js`):
+
+        export default function decodeUriComponent(encodedURI) {
+          try { return decodeURIComponent(encodedURI); }      // fast path
+          catch { return customDecodeURIComponent(encodedURI); }
+        }
+
+    `customDecodeURIComponent` walks every `(%XX)+` run and, when the native
+    decoder rejects a run, hands it to `decode()`:
+
+        let tokens = input.match(singleMatcher) || [];
+        for (let i = 1; i < tokens.length; i++) {
+          input = decodeComponents(tokens, i).join('');   // <-- the blow-up
+          tokens = input.match(singleMatcher) || [];
+        }
+
+    `decodeComponents` tries `decodeURIComponent(components.join(''))`, and on
+    failure splits the array in two and recurses on both halves. Running that
+    for every split index of a long run of invalid bytes makes the cost grow
+    super-linearly with the input length. Measured on 0.4.1 with a truncated
+    4-byte sequence (`%F0%9F%98`) repeated: 450 chars → 0.4 s, 900 → 1.7 s,
+    1800 → 7.9 s, 3600 → 38.5 s of synchronous CPU (~4.5× per doubling), so
+    a few kilobytes of URL stall the event loop for tens of seconds. The 0.5.0
+    fix (commit fa479da) deletes `decodeComponents` and `singleMatcher` and
+    decodes in one left-to-right O(n) pass.
+
+    NOTE the guard: the slow path runs ONLY when the native decodeURIComponent
+    THROWS. Well-formed input returns from the fast path, so a reachable call
+    is exploitable only if the attacker can send malformed percent-encoding —
+    which any URL, query string or path segment from a request allows.
+
+    How to assess reachability: this is almost always a TRANSITIVE dependency.
+    Its main consumer is `query-string` (`parse`, and `parseUrl`/`stringifyUrl`/
+    `pick`/`exclude`, which all go through `parse`), whose internal `decode()` helper calls it on every
+    key and value while the `decode` option is on — the default. The app-level
+    question is therefore whether untrusted URL/query data reaches
+    `queryString.parse(...)` (or another consumer). Marabou's per-package scope
+    pulls the caller packages in, so Jelly can follow app → query-string →
+    decode-uri-component. Enable --taint to check whether a user-input source
+    reaches the decoded string.
+
+    The advisory's own workaround is to cap the input length. Fixed in
+    decode-uri-component 0.5.0.
+  apiPattern:
+    # The package's only export IS the function: `import decode from 'decode-uri-component'`.
+    - "call <decode-uri-component>"
+    - "call <decode-uri-component>.default"
+  notes: >
+    EXPLOITABLE when the decoded STRING is attacker-controlled AND can carry malformed
+    percent-encoding — the slow fallback runs only when native decodeURIComponent throws.
+    Usually reached through query-string's parse()/parseUrl() on URL or query data, so
+    audit those call sites. Taint CONFIRMS when user input reaches the decoded string.
+    Fix: decode-uri-component >= 0.5.0 (or bound the input length).

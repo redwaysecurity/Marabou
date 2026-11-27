@@ -1,0 +1,7 @@
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.template (command injection via template options)"
+  apiPattern: "call <lodash>.template"
+  notes: "Reached by Formik form values (Formik element + useFormik hook) in App.tsx."

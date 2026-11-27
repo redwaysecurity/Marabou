@@ -1,0 +1,16 @@
+lockfileVersion: '6.0'
+
+dependencies:
+  lodash-legacy:
+    specifier: npm:lodash@4.17.20
+    version: /lodash@4.17.20
+
+packages:
+  /lodash@4.17.20:
+    resolution: {integrity: sha512-placeholder}
+    dependencies:
+      transitive-lib: 1.0.0
+    dev: false
+  /transitive-lib@1.0.0:
+    resolution: {integrity: sha512-placeholder}
+    dev: false

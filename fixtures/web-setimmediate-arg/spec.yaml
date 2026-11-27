@@ -1,0 +1,43 @@
+# Vulnerable-function spec — lodash command injection via _.template (CVE-2021-23337)
+#
+# lodash's _.template compiles a template string into a function; with attacker-
+# influenced template/options the compiled code allows command/code injection
+# (CWE-77/94). Fixed in 4.17.21.
+#   Advisory: https://github.com/advisories/GHSA-35jh-r3h4-6jhm
+
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.template — command/code injection via attacker-influenced template or options"
+  description: |
+    lodash versions prior to 4.17.21 are vulnerable to command injection through
+    the `_.template` function (CWE-77 / CWE-94).
+
+    `_.template` compiles a template string into a JavaScript function. When the
+    template string — or the `options` object (notably `variable`, `sourceURL`,
+    or the delimiter options) — is derived from untrusted input, an attacker can
+    break out of the generated function body and inject arbitrary JavaScript that
+    runs with the privileges of the process evaluating the template.
+
+    Impact: arbitrary code execution on whichever side compiles the template
+    (server-side RCE, or client-side script execution).
+
+    How to assess reachability: confirm that `_.template(...)` (or a deep import
+    `require('lodash/template')`) is actually invoked with a value that can carry
+    user input — the template body OR the options object. A call with only
+    hard-coded, constant templates is not exploitable. Enable --taint to check
+    whether a user-input source reaches the template argument.
+
+    Fixed in lodash 4.17.21.
+  apiPattern:
+    - "call <lodash>.template"
+    - "call <lodash>.default.template"
+    # deep/subpath import (common in RN for bundle size): import template from 'lodash/template'
+    - "call <lodash/template>"
+    # lodash/fp variant: fp/template.js is convert('template', require('../template')),
+    # i.e. a curried (arity-1) wrapper around the SAME vulnerable compile
+    - "call <lodash/fp/template>"
+  notes: >
+    EXPLOITABLE when the template string/options are attacker-influenced. Taint
+    (--taint) CONFIRMS when user input reaches _.template(). Fix: lodash >= 4.17.21.

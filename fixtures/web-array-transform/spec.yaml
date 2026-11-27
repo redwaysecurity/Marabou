@@ -1,0 +1,6 @@
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.template"
+  apiPattern: ["call <lodash>.template", "call <lodash>.default.template"]

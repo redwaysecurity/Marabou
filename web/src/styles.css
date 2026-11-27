@@ -1,0 +1,1185 @@
+/* Marabou — "Instrument": a precise reachability-triage console.
+   Signature: the trace — a teal signal line (entry → vulnerable call site) that
+   runs through the rail, the evidence path, and the call graph. */
+
+:root {
+  /* structural ink (the dark instrument chrome) */
+  --ink: #0e1117;
+  --ink-2: #171b24;
+  --ink-3: #232a36;
+  --ink-line: #2b333f;
+
+  /* light working surfaces */
+  --canvas: #eef1f5;
+  --surface: #ffffff;
+  --surface-2: #f6f8fa;
+  --line: #e4e8ee;
+  --line-strong: #cdd4de;
+
+  --text: #10151d;
+  --text-2: #48505d;
+  --muted: #79818f;
+
+  /* trace teal — brand/signal only, never a status */
+  --accent: #10b7a6;
+  --accent-ink: #087d71;
+  --accent-2: #35d6c4;
+  --accent-soft: #e2f7f4;
+  --accent-glow: rgba(16, 183, 166, 0.5);
+  --danger: #e5484d;
+  /* Caution amber — matches TAINT_META.unknown / the "used here" mark in JS, so a
+   * warning looks the same whether its color comes from CSS or from a component.
+   * It was REFERENCED by `var(--warn)` in four places before it was ever defined,
+   * which resolves to nothing: the "Approx failed" and "app-only taint" tags have
+   * been rendering with a transparent border and inherited text this whole time. */
+  --warn: #b0831f;
+
+  --radius: 14px;
+  --radius-sm: 9px;
+
+  /* layered elevation */
+  --elev-1: 0 1px 2px rgba(14, 17, 23, 0.05), 0 1px 3px rgba(14, 17, 23, 0.04);
+  --elev-2: 0 1px 2px rgba(14, 17, 23, 0.05), 0 12px 28px -14px rgba(14, 17, 23, 0.22);
+  --elev-3: 0 2px 4px rgba(14, 17, 23, 0.06), 0 24px 48px -20px rgba(14, 17, 23, 0.3);
+  --shadow: var(--elev-1);
+
+  /* Unified on Inter for a clean, corporate voice (Redway reference); tight
+     tracking + heavier weight give headings their display presence. */
+  --font-display: 'Inter Variable', system-ui, sans-serif;
+  --font-body: 'Inter Variable', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, Menlo, monospace;
+
+  color-scheme: light;
+  font-family: var(--font-body);
+  color: var(--text);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+/* ambient depth: a faint teal aura up top, so the canvas isn't dead flat */
+body::before {
+  content: ''; position: fixed; inset: 0 0 auto 0; height: 420px; pointer-events: none; z-index: 0;
+  background: radial-gradient(60% 100% at 50% -20%, rgba(16, 183, 166, 0.1), transparent 70%);
+}
+a { color: var(--accent-ink); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.mono { font-family: var(--font-mono); }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* --- top rail (dark instrument bar) --- */
+.rail {
+  position: relative; z-index: 2;
+  background: linear-gradient(180deg, #10141b, var(--ink));
+  color: #fff; border-bottom: 1px solid #05070a;
+}
+/* the signature trace: a thin teal signal line running under the rail */
+.rail::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent) 12%, var(--accent-2) 50%, var(--accent) 88%, transparent);
+  opacity: 0.85; box-shadow: 0 0 14px var(--accent-glow);
+  mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+}
+.rail-inner {
+  max-width: 1360px; margin: 0 auto; padding: 0 24px;
+  height: 64px; display: flex; align-items: center; justify-content: space-between;
+}
+.brand { display: flex; align-items: center; gap: 13px; color: #fff; }
+.brand:hover { text-decoration: none; }
+.brand-chip {
+  width: 40px; height: 40px; border-radius: 12px; background: #fcfbf6;
+  display: grid; place-items: center; padding: 4px; flex: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06), 0 4px 12px -4px rgba(0, 0, 0, 0.5);
+  transition: transform 0.2s ease;
+}
+.brand:hover .brand-chip { transform: translateY(-1px) rotate(-2deg); }
+.brand-chip img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.wordmark {
+  font-family: var(--font-display); font-weight: 600; font-size: 21px; letter-spacing: -0.01em;
+  align-self: baseline; line-height: 40px;
+}
+.tagline {
+  font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.14em;
+  text-transform: uppercase; color: #8791a3; align-self: center;
+}
+@media (max-width: 560px) { .tagline { display: none; } }
+.rail-nav { display: flex; align-items: center; gap: 18px; }
+.rail-nav a {
+  font-family: var(--font-display); font-size: 14px; font-weight: 500; color: #c7cdd8;
+  padding: 6px 2px; border-bottom: 2px solid transparent; transition: color 0.15s ease, border-color 0.15s ease;
+}
+.rail-nav a:hover { color: #fff; text-decoration: none; border-bottom-color: rgba(255, 255, 255, 0.5); }
+/* On the dark rail a white `secondary` chip is a bright slab. Same button, tuned
+   to its context: a quiet glass outline that reads as a control without shouting. */
+.rail-nav a.btn-sm.secondary {
+  background: rgba(255, 255, 255, 0.07); color: #dfe4ec;
+  border: 1px solid rgba(255, 255, 255, 0.18); border-bottom-width: 1px;
+}
+.rail-nav a.btn-sm.secondary:hover {
+  background: rgba(255, 255, 255, 0.13); color: #fff;
+  border-color: rgba(255, 255, 255, 0.34); filter: none; box-shadow: none;
+}
+
+.page { position: relative; z-index: 1; max-width: 1360px; margin: 0 auto; padding: 32px 24px 72px; }
+.page:has(.two-col) { max-width: min(1720px, 96vw); } /* finding page: wide code card + graph */
+/* Fill mode is `backwards`, NOT `both`, and that is load-bearing: a forwards
+ * fill keeps the final keyframe applied forever, and `transform: none` in a
+ * filling keyframe computes to an identity MATRIX, not to none — which makes
+ * every one of these elements a containing block for `position: fixed`
+ * descendants. That silently anchored the maximized code panel to its column
+ * instead of the viewport. The forwards fill buys nothing anyway: the `to`
+ * keyframe is exactly the element's natural state. */
+.page > * { animation: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards; }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+/* --- headings / eyebrows --- */
+h1 { font-family: var(--font-display); font-weight: 700; font-size: 30px; letter-spacing: -0.025em; margin: 6px 0 22px; }
+h2 { font-family: var(--font-display); font-weight: 700; font-size: 18px; letter-spacing: -0.015em; margin: 0; }
+h3 { font-family: var(--font-display); font-weight: 600; font-size: 14px; margin: 0 0 12px; letter-spacing: 0; }
+h4 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.11em; color: var(--muted); margin: 16px 0 8px; font-weight: 600; }
+.eyebrow {
+  font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.18em;
+  text-transform: uppercase; color: var(--accent-ink); font-weight: 500;
+}
+
+/* --- surfaces --- */
+.card {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 22px; margin-bottom: 16px; box-shadow: var(--elev-2);
+}
+.stack { display: flex; flex-direction: column; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row.spread { justify-content: space-between; }
+/* --- project nameplate: which codebase is under analysis (deep pages) --- */
+.proj-plate {
+  display: flex; align-items: baseline; gap: 12px;
+  background: var(--ink); color: #eef2f7;
+  border-radius: var(--radius-sm);
+  padding: 11px 16px;
+  box-shadow: inset 3px 0 0 var(--accent); /* trace edge — same motif as taint marks */
+  margin-bottom: 14px;
+}
+.pp-eyebrow {
+  flex: 0 0 auto; font-family: var(--font-mono); font-size: 10px;
+  letter-spacing: 0.16em; text-transform: uppercase; color: var(--accent-2);
+  transform: translateY(-1px);
+}
+.pp-name {
+  flex: 0 0 auto; font-family: var(--font-display); font-weight: 650;
+  font-size: 16px; letter-spacing: -0.01em; color: #f4f7fb;
+}
+.pp-path {
+  flex: 1 1 auto; min-width: 0; text-align: right;
+  font-family: var(--font-mono); font-size: 12px; color: #93a0b2;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pp-chip {
+  flex: 0 0 auto; align-self: center; font-size: 11px; padding: 2px 9px;
+  border-radius: 999px; background: rgba(16, 183, 166, 0.16);
+  color: var(--accent-2); border: 1px solid rgba(16, 183, 166, 0.3);
+}
+@media (max-width: 640px) {
+  .proj-plate { flex-wrap: wrap; gap: 4px 10px; }
+  .pp-path { flex-basis: 100%; text-align: left; }
+}
+
+.crumbs { font-family: var(--font-mono); font-size: 12px; color: var(--muted); margin-bottom: 18px; }
+.crumbs a { color: var(--text-2); }
+.crumbs a:hover { color: var(--accent-ink); }
+.crumbs strong { color: var(--text); font-weight: 600; }
+
+/* --- controls ---
+   These rules match ANCHORS carrying a button class as well as real <button>s:
+   <Link className="btn-sm secondary"> is this app's idiom for a navigational
+   action, and while they were scoped to the `button` ELEMENT alone those links
+   picked up none of it and rendered as bare text (7 of them, across 4 screens).
+
+   The selector lists are comma-separated ON PURPOSE — never `:is()`. `:is()`
+   gives EVERY argument the specificity of its most specific one, so
+   `:is(button, a.btn-sm)` scores (0,1,1) even where it matches a plain
+   <button>. That outranks every single-class button style in this file —
+   .tag, .hit, .filter, .trace-step, .sink-head, .link-btn, .spec-ms-btn,
+   .bs-chip, .sink-mark — and silently turned all of them into black primary
+   buttons. A comma list keeps each selector's own specificity, so `button`
+   stays at (0,0,1) exactly as it always was. */
+button, a.btn, a.btn-sm {
+  font: inherit; font-weight: 500; padding: 9px 15px; border-radius: var(--radius-sm);
+  border: 1px solid var(--ink); background: var(--ink); color: #fff; cursor: pointer; text-align: center;
+  transition: transform 0.06s ease, box-shadow 0.18s ease, filter 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+button:hover:not(:disabled), a.btn:hover:not(:disabled), a.btn-sm:hover:not(:disabled) { filter: brightness(1.14); box-shadow: var(--elev-2); }
+button:active:not(:disabled), a.btn:active:not(:disabled), a.btn-sm:active:not(:disabled) { transform: translateY(1px); box-shadow: none; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+button.secondary, a.btn.secondary, a.btn-sm.secondary { background: var(--surface); color: var(--text); border-color: var(--line-strong); }
+button.secondary:hover:not(:disabled), a.btn.secondary:hover:not(:disabled), a.btn-sm.secondary:hover:not(:disabled) { border-color: var(--ink); filter: none; }
+button.ghost, a.btn.ghost, a.btn-sm.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 6px 8px; box-shadow: none; }
+/* The × that removes an app-package pill. Its class was `linklike`, which is
+   defined NOWHERE in this file — so it fell through to the base rule and
+   rendered as a full-size, near-black PRIMARY button inside the pill. */
+/* (0,2,1) — the same specificity as the `.ghost` rule above, which sets
+   `padding: 6px 8px`; a bare `.pill-x` (0,1,0) would lose to it and the × would
+   stay oversized. Equal specificity, declared later, so this wins. */
+button.ghost.pill-x, a.ghost.pill-x { padding: 0 1px; font-size: 14px; line-height: 1; border: none; }
+button.ghost.pill-x:hover:not(:disabled), a.ghost.pill-x:hover:not(:disabled) { background: transparent; box-shadow: none; }
+button.ghost:hover:not(:disabled), a.btn.ghost:hover:not(:disabled), a.btn-sm.ghost:hover:not(:disabled) { color: var(--danger); background: rgba(229, 72, 77, 0.09); filter: none; box-shadow: none; }
+button.accent, a.btn.accent, a.btn-sm.accent {
+  background: linear-gradient(180deg, var(--accent-2), var(--accent)); border-color: var(--accent-ink);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.25) inset, 0 6px 16px -8px var(--accent-glow);
+}
+button.accent:hover:not(:disabled), a.btn.accent:hover:not(:disabled), a.btn-sm.accent:hover:not(:disabled) { filter: brightness(1.05); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.3) inset, 0 10px 22px -8px var(--accent-glow); }
+button.btn-sm, a.btn-sm { padding: 5px 11px; font-size: 12.5px; border-radius: 8px; }
+/* A <button> is inline-block and never underlined; an anchor is neither, so it
+   needs both said explicitly — including on :hover, where the generic
+   `a:hover { text-decoration: underline }` would otherwise win on equal
+   specificity by appearing earlier in the file. */
+a.btn, a.btn-sm { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+a.btn:hover, a.btn-sm:hover { text-decoration: none; }
+/* Refined secondary actions: a soft accent-tinted chip — clearly interactive and
+   on-brand, yet quiet enough that "Run scan" stays the single bold CTA. */
+button.soft, a.btn.soft, a.btn-sm.soft {
+  background: var(--accent-soft); color: var(--accent-ink);
+  border-color: #b7e8e1; box-shadow: none; font-weight: 600;
+}
+button.soft:hover:not(:disabled), a.btn.soft:hover:not(:disabled), a.btn-sm.soft:hover:not(:disabled) {
+  background: #cdeeea; border-color: var(--accent-2); color: var(--accent-ink);
+  filter: none; box-shadow: 0 4px 14px -9px var(--accent-glow);
+}
+
+input[type='text'], textarea {
+  font: inherit; padding: 10px 12px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm); background: var(--surface); color: var(--text); width: 100%;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+input[type='text']::placeholder, textarea::placeholder { color: #a8afba; }
+input[type='text']:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+textarea { min-height: 64px; margin-top: 8px; resize: vertical; }
+
+.spec-select {
+  font: inherit; font-size: 12.5px; min-width: 260px; max-width: 440px; padding: 5px 26px 5px 9px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface);
+  color: var(--text); cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.spec-select:hover:not(:disabled) { border-color: var(--ink); }
+.spec-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.spec-select:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* --- per-package multi-spec picker (deep analyze) --- */
+.spec-ms { position: relative; display: inline-block; }
+.spec-ms-btn {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-width: 140px; max-width: 220px; font: inherit; font-size: 12.5px; padding: 5px 9px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface);
+  color: var(--ink); cursor: pointer; transition: border-color 0.15s ease;
+}
+.spec-ms-btn:hover:not(:disabled) { border-color: var(--ink); }
+.spec-ms-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.spec-ms-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.spec-ms-caret { color: var(--muted); font-size: 11px; flex: none; }
+.spec-ms-panel {
+  position: absolute; z-index: 40; top: calc(100% + 4px); left: 0;
+  min-width: 230px; max-height: 260px; overflow: auto; padding: 6px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm); box-shadow: var(--elev-2);
+}
+.spec-ms-opt {
+  display: flex; align-items: center; gap: 8px; padding: 5px 6px;
+  font-size: 12.5px; border-radius: 6px; cursor: pointer; white-space: nowrap; color: var(--ink);
+}
+.spec-ms-opt:hover { background: var(--surface-2); }
+.spec-ms-opt input { cursor: pointer; margin: 0; }
+.spec-ms-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- tables --- */
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+thead th {
+  text-align: left; padding: 9px 12px; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: 0.09em; color: var(--muted); border-bottom: 1px solid var(--line); font-weight: 600;
+}
+thead th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+thead th.sortable:hover { color: var(--ink); }
+thead th[aria-sort='ascending'], thead th[aria-sort='descending'] { color: var(--ink); }
+tbody td { padding: 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tbody tr { transition: background 0.12s ease; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--surface-2); }
+tr.disabled { color: var(--muted); }
+tr.disabled:hover { background: transparent; }
+
+/* --- badges / pills --- */
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+  color: #fff; font-size: 11.5px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.2) inset, 0 1px 3px rgba(14, 17, 23, 0.18);
+}
+.badge::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: rgba(255, 255, 255, 0.9); box-shadow: 0 0 6px rgba(255, 255, 255, 0.7); }
+.pill {
+  display: inline-block; padding: 2px 8px; border-radius: 7px; margin: 0 4px 2px 0; white-space: nowrap;
+  background: var(--surface-2); border: 1px solid var(--line); font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2);
+}
+/* Advisory pill colored by severity (background set inline from SEVERITY_META). */
+.sev-pill { color: #fff; border-color: transparent; font-weight: 500; }
+/* CVE/GHSA badge rendered as a link to the advisory's public page (new tab).
+ * Keeps the pill look: inherits the pill's color, no default link underline. */
+a.advisory-link { color: inherit; text-decoration: none; cursor: pointer; }
+a.advisory-link:hover { text-decoration: underline; border-color: var(--accent); filter: brightness(1.06); }
+a.advisory-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tag {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-strong);
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-2); background: var(--surface);
+}
+
+/* --- dashboard --- */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); gap: 18px; }
+.project-card { position: relative; display: block; color: inherit; overflow: hidden; transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease; }
+.project-card::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2)); opacity: 0; transition: opacity 0.16s ease;
+}
+.project-card:hover { text-decoration: none; border-color: var(--line-strong); transform: translateY(-3px); box-shadow: var(--elev-3); }
+.project-card:hover::after { opacity: 1; }
+.project-name { font-family: var(--font-display); font-weight: 600; font-size: 17px; letter-spacing: -0.01em; }
+.confirmed-pill {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  color: var(--danger); background: rgba(229, 72, 77, 0.1); border: 1px solid rgba(229, 72, 77, 0.3);
+  white-space: nowrap;
+}
+.confirmed-pill:hover { text-decoration: none; background: rgba(229, 72, 77, 0.16); border-color: var(--danger); }
+/* Reachable-but-not-confirmed count pill — orange, sits between exploitable and unknown. */
+.reachable-pill {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  color: #db7a0e; background: rgba(219, 122, 14, 0.1); border: 1px solid rgba(219, 122, 14, 0.3);
+  white-space: nowrap;
+}
+.reachable-pill:hover { text-decoration: none; background: rgba(219, 122, 14, 0.16); border-color: #db7a0e; }
+/* Undetermined (unknown) count pill — amber, sits under the exploitable pill. */
+.unknown-pill {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  color: #b0831f; background: rgba(176, 131, 31, 0.1); border: 1px solid rgba(176, 131, 31, 0.3);
+  white-space: nowrap;
+}
+.unknown-pill:hover { text-decoration: none; background: rgba(176, 131, 31, 0.16); border-color: #b0831f; }
+.pill-stack { display: inline-flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.project-confirmed { display: flex; align-items: baseline; gap: 7px; margin: 8px 0 2px; }
+.confirmed-num { font-family: var(--font-display); font-weight: 600; font-size: 20px; line-height: 1; color: var(--text-2); }
+.confirmed-num.hot { color: var(--danger); }
+/* Per-project verdict-tier counts on the dashboard card (--pv = the tier color). */
+.project-verdicts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0 2px; }
+.pv-cell {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 7px 4px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface-2); text-align: center;
+}
+.pv-cell.hot { border-color: color-mix(in srgb, var(--pv) 55%, var(--line)); }
+.pv-num {
+  font-family: var(--font-display); font-weight: 600; font-size: 19px; line-height: 1;
+  color: var(--muted);
+}
+.pv-cell.hot .pv-num { color: var(--pv); }
+.pv-label {
+  font-size: 10px; letter-spacing: 0.02em; text-transform: uppercase; color: var(--muted);
+  line-height: 1.15;
+}
+.project-path { font-family: var(--font-mono); font-size: 12px; color: var(--muted); margin: 4px 0 16px; word-break: break-all; }
+.project-remove { position: absolute; top: 12px; right: 12px; }
+
+/* VEX status ledger — a stacked meter of triage counts */
+.ledger { display: flex; height: 9px; border-radius: 999px; overflow: hidden; background: var(--line); box-shadow: inset 0 1px 2px rgba(14, 17, 23, 0.08); }
+.ledger > span { height: 100%; }
+.ledger-legend { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-top: 11px; font-size: 12px; }
+.ledger-key { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.ledger-dot { width: 8px; height: 8px; border-radius: 50%; }
+.ledger-empty { font-size: 12px; color: var(--muted); }
+
+/* --- add-project panel --- */
+.add-panel { border: 1px dashed var(--line-strong); background: linear-gradient(180deg, var(--surface), var(--surface-2)); }
+.add-grid { display: grid; grid-template-columns: 1fr 220px auto; gap: 10px; }
+@media (max-width: 720px) { .add-grid { grid-template-columns: 1fr; } }
+.field-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 5px; display: block; font-weight: 600; }
+
+/* --- states --- */
+.error { background: #fdeceb; border: 1px solid #f6c9c7; color: #a3231f; padding: 10px 12px; border-radius: var(--radius-sm); font-size: 13px; }
+.notice { background: var(--accent-soft); border: 1px solid #a9e4dc; color: var(--accent-ink); padding: 10px 12px; border-radius: var(--radius-sm); font-size: 13px; }
+.spec-editor { width: 100%; min-height: 200px; font-size: 12.5px; background: var(--ink); color: #eaeaf0; border-color: var(--ink-3); }
+.empty { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 44px; text-align: center; color: var(--muted); background: var(--surface-2); }
+.empty-brand::before {
+  content: ''; display: block; width: 132px; height: 132px; margin: 0 auto 16px;
+  background: url('/marabou-bird.png') center / contain no-repeat;
+  opacity: 0.22;
+}
+.progress { height: 6px; background: var(--line); border-radius: 999px; overflow: hidden; }
+.progress > span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width 0.25s ease; }
+
+/* --- summary lockup (project inventory) --- */
+.metric { display: flex; flex-direction: column; gap: 4px; }
+.metric b { font-family: var(--font-display); font-size: 36px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; }
+.metric b.hot { color: var(--danger); }
+.metric b.ok { color: #2f8a45; }
+
+/* --- project scan card --- */
+.scan-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 20px; }
+.scan-stats { display: flex; align-items: center; gap: 44px; flex-wrap: wrap; }
+.scan-meta {
+  display: flex; flex-direction: column; gap: 7px; margin-left: auto;
+  padding-left: 32px; border-left: 1px solid var(--line); align-self: stretch; justify-content: center;
+}
+.scan-meta-row { display: flex; align-items: center; gap: 8px; }
+.scan-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); flex-wrap: wrap;
+}
+.scan-actions-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* View triage / Compare scans / Export CSV / Run scan — one consistent size.
+   Matches anchors too: two of these are <Link>s, and scoping this to the
+   `button` ELEMENT is what made them render a size larger than their siblings. */
+.scan-actions button, .scan-actions a.btn, .scan-actions a.btn-sm { font-size: 13.5px; font-weight: 600; }
+
+/* --- scan history (small multiples, INSIDE the scan card's stats row) --- */
+/* Sits between the metrics and the scan metadata, so it takes the leftover width
+   rather than a band of its own. `min-width: 0` is what lets a flex item actually
+   shrink below its content; `flex-basis` lets it wrap to its own line on a narrow
+   card instead of squeezing the metadata out. The hairline mirrors the one
+   `.scan-meta` already draws, so the row reads as three separated groups. */
+.scan-trend {
+  flex: 1 1 280px; min-width: 0; align-self: stretch;
+  padding-left: 24px; border-left: 1px solid var(--line);
+}
+/* `.scan-meta` pushes itself right with `margin-left: auto`, which it needs when
+   it follows the metrics directly (a project with one scan draws no chart). With
+   the chart in between, the chart's `flex-grow` already absorbs the slack — and
+   the auto margin then only shows up when the row WRAPS, as a large dead gap
+   between the chart and the metadata below it. */
+.scan-trend + .scan-meta { margin-left: 0; }
+.scan-trend-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 2px;
+}
+.scan-trend-head .eyebrow { font-size: 10px; }
+.scan-trend-head button { padding: 2px 8px; font-size: 11px; }
+/* The SVG carries its own x-axis band, so the container must not clip it — a
+   fixed height that excludes the axis is what produces a tiny nested scrollbar. */
+.scan-trend-plot { position: relative; }
+.scan-trend-plot svg { display: block; overflow: visible; touch-action: none; }
+.scan-trend-plot svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.scan-trend-readout {
+  position: absolute; top: 0; z-index: 3; pointer-events: none;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 8px;
+  padding: 8px 10px; box-shadow: 0 8px 24px -12px rgba(16, 21, 29, 0.35);
+  font-size: 12px; min-width: 176px;
+}
+.scan-trend-readout-head { color: var(--text-2); font-size: 11px; margin-bottom: 6px; }
+/* Values lead, labels follow: here the reader already has the series and wants
+   the number, so the number is the strong element. */
+.scan-trend-readout-row { display: flex; align-items: baseline; gap: 7px; line-height: 1.7; }
+.scan-trend-readout-row b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 42px; text-align: right; }
+.scan-trend-readout-row span:last-child { color: var(--text-2); }
+/* A short stroke of the series colour, not a filled box — at readout density a
+   box is data-weight ink doing a label's job. */
+.scan-trend-key { width: 12px; height: 2px; border-radius: 1px; flex: none; align-self: center; }
+.scan-trend-readout-sub {
+  margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line);
+  color: var(--text-2); font-size: 11px;
+}
+/* Full card width, below the stats row — see `ScanTrendTable`. */
+.scan-trend-table { overflow-x: auto; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.scan-trend-table table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.scan-trend-table th, .scan-trend-table td { padding: 3px 8px; text-align: left; border-bottom: 1px solid var(--line); }
+/* Date and commit on ONE line — wrapping the hash under the date doubles every
+   row's height for no gain, and the table scrolls horizontally if it must. */
+.scan-trend-table td:first-child { white-space: nowrap; }
+.scan-trend-table th { color: var(--text-2); font-weight: 600; }
+.scan-trend-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* --- filter chips --- */
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
+.filter-divider { width: 1px; align-self: stretch; background: var(--line-strong); margin: 3px 4px; }
+.filter { font-size: 12.5px; padding: 6px 12px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line-strong); color: var(--text-2); transition: box-shadow 0.15s ease, transform 0.06s ease; }
+.filter:hover:not(.active) { border-color: var(--ink); filter: none; }
+.filter.active { color: #fff; border-color: transparent; box-shadow: 0 6px 16px -8px rgba(14, 17, 23, 0.4); }
+
+/* --- code + call graph --- */
+/* Finding page: code reader (primary, flexible) on the left with its comments
+   below; the data-flow trace + taint graph in a solid right rail wide enough for
+   the "file:line · call" steps and the flow diagram. */
+.two-col { display: grid; grid-template-columns: minmax(0, 1fr) clamp(320px, 30%, 460px); gap: 20px; align-items: start; }
+@media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
+/* Verdict reason on the finding card — sized to the card's density (the browser
+ * default of 16px reads oversized next to the rest of the UI). */
+.reason-text { font-size: 13.5px; line-height: 1.55; color: var(--text-2); margin: 6px 0 12px; }
+/* Secondary "why unknown" cause breakdown under the verdict filters. */
+.cause-filters { margin-top: 8px; align-items: center; }
+.cause-filters-label {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--muted); margin-right: 2px;
+}
+/* Why an `unknown` verdict is unknown — the structured cause + next action. */
+.unknown-cause {
+  border-left: 3px solid var(--warn); background: var(--surface-2);
+  border-radius: 0 8px 8px 0; padding: 9px 12px; margin: 0 0 12px;
+}
+.unknown-cause-head { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+.unknown-cause-chip {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.02em; color: #fff;
+  background: var(--warn); border-radius: 5px; padding: 2px 8px;
+}
+.unknown-cause-why {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--muted);
+}
+.unknown-cause-blurb { font-size: 13px; line-height: 1.5; color: var(--text-2); margin: 0 0 6px; }
+.unknown-cause-next { font-size: 13px; line-height: 1.5; color: var(--text-1); margin: 0; }
+/* The advisory's apiPattern(s), lifted out of the reason prose into chips. */
+.api-patterns { margin: 0 0 12px; }
+.api-patterns-label {
+  display: block; font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--muted); margin-bottom: 6px;
+}
+.api-pattern-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.api-pattern {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px;
+}
+.api-pattern .api-kind {
+  font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--accent-ink); background: var(--accent-soft); border-radius: 4px; padding: 1px 5px; flex: none;
+}
+.api-pattern code {
+  font-family: var(--font-mono); font-size: 12px; color: var(--text); overflow-wrap: anywhere;
+}
+/* Rich CVE/advisory prose on the finding card — collapsible; text preserved. */
+.advisory-desc { margin: 4px 0 2px; border-top: 1px solid var(--line); padding-top: 10px; }
+.advisory-desc > summary {
+  display: flex; align-items: center; gap: 8px;
+  cursor: pointer; font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
+  text-transform: uppercase; color: var(--muted); user-select: none;
+  list-style: none; transition: color 0.15s ease;
+}
+.advisory-desc > summary::-webkit-details-marker { display: none; }
+/* Custom chevron that rotates open — replaces the default disclosure triangle. */
+.advisory-desc > summary::before {
+  content: ''; flex: none; width: 6px; height: 6px; margin-left: 2px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform 0.2s ease;
+}
+.advisory-desc[open] > summary::before { transform: rotate(45deg); }
+.advisory-desc > summary:hover { color: var(--accent-ink); }
+.advisory-desc-body {
+  margin-top: 8px; overflow-wrap: anywhere; font-size: 13.5px;
+  line-height: 1.55; color: var(--text-2); max-height: 360px; overflow-y: auto;
+}
+/* Markdown rendered from advisory prose (react-markdown). Scoped so it doesn't
+ * leak into the rest of the card. */
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown p { margin: 0 0 10px; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 {
+  margin: 14px 0 6px; line-height: 1.3; color: var(--text); font-weight: 600;
+}
+.markdown h1 { font-size: 16px; }
+.markdown h2 { font-size: 14.5px; }
+.markdown h3, .markdown h4 { font-size: 13.5px; }
+.markdown ul, .markdown ol { margin: 0 0 10px; padding-left: 20px; }
+.markdown li { margin: 2px 0; }
+.markdown a { color: var(--accent-ink); text-decoration: underline; overflow-wrap: anywhere; }
+.markdown code {
+  font-family: var(--font-mono); font-size: 12px; background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 4px; padding: 0.5px 4px; overflow-wrap: anywhere;
+}
+.markdown pre {
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 8px 10px; overflow-x: auto; margin: 0 0 10px;
+}
+.markdown pre code { background: none; border: none; padding: 0; }
+.markdown blockquote {
+  margin: 0 0 10px; padding: 2px 0 2px 10px; border-left: 3px solid var(--line-strong); color: var(--muted);
+}
+/* display:block + overflow-x lets a wide advisory table scroll inside the
+ * narrow card instead of spilling past it. */
+.markdown table {
+  display: block; width: max-content; max-width: 100%; overflow-x: auto;
+  border-collapse: collapse; margin: 0 0 10px; font-size: 12.5px;
+}
+.markdown th, .markdown td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+.markdown th { background: var(--surface-2); font-weight: 600; color: var(--text); }
+.markdown del { color: var(--muted); }
+/* Taint graph: full-width panel at the bottom of the finding page. */
+.taint-graph .callgraph { height: 520px; }
+.code-nav { display: grid; grid-template-columns: 240px 1fr; gap: 12px; align-items: start; }
+@media (max-width: 700px) { .code-nav { grid-template-columns: 1fr; } }
+.tree-pane { border: 1px solid var(--line); border-radius: var(--radius-sm); max-height: 560px; overflow: auto; font-size: 13px; padding: 6px 0; background: var(--surface-2); }
+.file-tree { user-select: none; font-family: var(--font-mono); font-size: 12.5px; }
+.tree-row { padding: 3px 8px; cursor: pointer; white-space: nowrap; color: var(--text-2); border-radius: 6px; }
+.tree-row:hover { background: var(--accent-soft); color: var(--text); }
+.tree-row.sel { background: var(--accent); color: #fff; }
+.tree-icon { display: inline-block; width: 14px; color: inherit; opacity: 0.7; }
+.code-search { display: flex; gap: 6px; align-items: center; }
+.code-search input { min-width: 220px; padding: 6px 10px; }
+.search-results { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); padding: 8px 10px; margin-bottom: 12px; max-height: 220px; overflow: auto; }
+.hit-list { list-style: none; margin: 0; padding: 0; }
+.hit-list li { margin: 0; }
+.hit { display: flex; gap: 10px; width: 100%; text-align: left; background: transparent; border: none; color: var(--text); padding: 5px 7px; border-radius: 7px; cursor: pointer; align-items: baseline; box-shadow: none; }
+.hit:hover { background: var(--accent-soft); filter: none; box-shadow: none; }
+.hit.sel { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.hit-loc { font-size: 11.5px; color: var(--accent-ink); white-space: nowrap; flex: none; }
+.hit-preview { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-viewer { min-width: 0; border: 1px solid var(--ink-3); border-radius: var(--radius-sm); overflow: hidden; box-shadow: var(--elev-2); }
+.viewer-file { font-family: var(--font-mono); color: #c9d1e0; background: var(--ink-2); padding: 7px 11px; font-size: 12px; border-bottom: 1px solid var(--ink-line); }
+.viewer-empty { padding: 28px; border: 1px dashed var(--line-strong); border-radius: var(--radius-sm); color: var(--muted); }
+.viewer-pane { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+
+/* --- spec-gap alert (advisories no spec can answer) ------------------------
+ * Amber, not red: a gap is missing COVERAGE, not a confirmed vulnerability. It
+ * still leads the page, because an uncovered advisory is invisible everywhere
+ * else — absence in the findings list reads the same as "analyzed and safe". */
+.card.spec-gap { border-left: 3px solid var(--warn); }
+.card.spec-gap.ok { border-left-color: #46A758; }
+.gap-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--warn); margin-right: 7px; vertical-align: middle; }
+.gap-dot.ok { background: #46A758; }
+.gap-list { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+.gap-pkg { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.gap-pkg:last-child { border-bottom: none; }
+.gap-pkg-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.gap-row { display: flex; align-items: baseline; gap: 8px; padding: 3px 0 3px 14px; flex-wrap: wrap; }
+.gap-summary { font-size: 12.5px; color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
+
+/* --- maximized code panel -------------------------------------------------
+ * Reading a vulnerable call site means reading the function around it, and the
+ * in-page viewer is a 60vh box in the left column. Maximizing grows the panel
+ * IN PLACE (fixed overlay, same React subtree) rather than opening a modal copy
+ * of it: the open file, the scroll position, the taint marks and the CodeMirror
+ * instance all survive the toggle. The tree pane comes along, so navigating to
+ * another file does not force a trip back out. */
+/* `.page` sets `z-index: 1`, which makes it a STACKING CONTEXT — so no z-index
+ * on a descendant can lift the panel over the rail (`z-index: 2`), however large.
+ * Dropping it to `auto` while maximized removes the context for exactly as long
+ * as the overlay is up, which beats re-parenting the panel through a portal:
+ * a portal would remount the subtree and throw away the CodeMirror instance,
+ * the fetched file and the reader's scroll position. Nothing else in the page
+ * competes — the dropdowns top out at 40 and stay under the backdrop. */
+.page:has(.card.maximized) { z-index: auto; }
+/* Matches `.analysis-overlay`, the app's other full-viewport surface. */
+.overlay-backdrop {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(14, 17, 23, 0.5); backdrop-filter: blur(3px);
+  animation: overlay-in 0.18s ease both;
+}
+.card.maximized {
+  position: fixed; inset: 12px; z-index: 61; margin: 0;
+  display: flex; flex-direction: column; overflow: auto;
+  box-shadow: var(--elev-3);
+}
+.maximize-btn { display: inline-flex; align-items: center; gap: 6px; }
+/* `align-items: start` keeps the panes at content height in the page; maximized
+ * they must stretch, and `min-height: 0` lets a grid item shrink below its
+ * content so the editor scrolls instead of the card growing past the viewport. */
+.card.maximized .code-nav { flex: 1; min-height: 0; align-items: stretch; grid-template-columns: 300px 1fr; }
+/* Restate the narrow-screen collapse: the rule above outranks the `.code-nav`
+ * media query, so without this a phone-width panel keeps a 300px tree column
+ * and leaves the editor a sliver. */
+@media (max-width: 700px) { .card.maximized .code-nav { grid-template-columns: 1fr; } }
+.card.maximized .tree-pane { max-height: none; }
+/* The flow pane carries file:line + a call expression per hop; the tree's 300px
+ * wraps nearly every row, so it gets the room a trace needs. */
+.card.maximized .code-nav.with-flow { grid-template-columns: 1fr 360px; }
+/* The flow reads to the RIGHT of the code: the editor keeps the tree's left
+ * slot, and the pane is moved by grid order, not by re-parenting it, so the
+ * editor instance and its scroll position survive the toggle. */
+.card.maximized .code-nav.with-flow .flow-pane { order: 2; }
+.card.maximized .code-nav.with-flow .viewer-pane { order: 1; }
+@media (max-width: 700px) { .card.maximized .code-nav.with-flow { grid-template-columns: 1fr; } }
+.flow-pane { padding: 8px 10px; }
+.flow-pane-head { margin: 2px 0 8px; font-size: 13px; }
+.flow-sink { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px 8px 8px; margin-bottom: 8px; background: var(--surface); }
+.flow-sink.showing { border-color: var(--accent); }
+.flow-sink-head { font-size: 13px; margin-bottom: 2px; overflow-wrap: anywhere; }
+.flow-sink-head .sink-callee { font-family: var(--font-mono); font-size: 12px; color: var(--accent-ink); }
+.flow-sink-head .muted { font-family: var(--font-mono); font-size: 12px; }
+.card.maximized .viewer-pane { min-height: 0; }
+.card.maximized .search-results { flex: none; }
+/* The editor's own height comes from the `fill` prop (a CodeMirror theme beats a
+ * stylesheet rule); these give it a parent with a definite height to fill. */
+.card.maximized .code-viewer.fill { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.card.maximized .code-viewer.fill > [class*='cm-theme'] { flex: 1; min-height: 0; }
+.viewer-legend { display: flex; align-items: center; }
+.lg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+.cm-editor { font-size: 12.5px; }
+.cm-focus-line { background-color: rgba(229, 72, 77, 0.22) !important; }
+/* The hop the reader just clicked. Three blinks, then it settles into whatever
+ * role colour the line already has — the pulse draws the eye, the colour says
+ * what the line is. Outline, not background, so it shows on a source (teal),
+ * a use (amber) and a sink (red) alike. */
+.cm-pulse-line { animation: hop-blink 1.8s ease-out both; }
+/* The exact token a hop names — the argument and the result of one call blink
+ * different text, which is what tells two hops on one line apart. */
+.cm-pulse-span { animation: hop-blink 1.8s ease-out both; border-radius: 3px; }
+@keyframes hop-blink {
+  0%, 100% { outline: 2px solid transparent; outline-offset: -2px; filter: none; }
+  8%, 40%, 72% { outline: 2px solid #fff; outline-offset: -2px; filter: brightness(1.6); }
+  24%, 56% { outline: 2px solid transparent; outline-offset: -2px; filter: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cm-pulse-line, .cm-pulse-span { animation: none; outline: 2px solid #fff; outline-offset: -2px; }
+}
+
+/* --- beautified (de-minified) snippet, rendered inline --- */
+.beautified-snippet { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+.bs-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.bs-tag { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: rgba(176, 131, 31, 0.18); color: #B0831F; font-size: 11px; }
+/* In the CodeViewer header the tag sits next to the filename (not pushed right). */
+.viewer-file .bs-tag { margin-left: 8px; }
+/* Picker for de-minified call sites: chips that open a snippet in the main viewer. */
+.bs-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+.bs-chip { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 11.5px; cursor: pointer; }
+.bs-chip:hover { border-color: var(--accent); }
+.bs-chip.sel { border-color: #B0831F; background: rgba(176, 131, 31, 0.18); color: #B0831F; }
+.bs-code { margin: 0; padding: 6px 0; font-size: 12.5px; line-height: 1.5; overflow-x: auto; }
+.bs-line { display: flex; white-space: pre; }
+.bs-focus { background-color: rgba(229, 72, 77, 0.22); }
+.bs-gutter { flex: 0 0 auto; width: 3.2em; padding-right: 12px; text-align: right; color: var(--muted); user-select: none; }
+.bs-text { flex: 1 1 auto; padding-right: 12px; }
+.callgraph { height: 440px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+
+/* --- the trace (evidence path signature) --- */
+.trace { position: relative; margin: 6px 0 0; padding-left: 6px; }
+.trace-step {
+  display: grid; grid-template-columns: 22px minmax(0, 1fr) minmax(0, auto); align-items: center; gap: 10px;
+  width: 100%; text-align: left; background: transparent; border: none; color: var(--text);
+  padding: 8px; border-radius: var(--radius-sm); cursor: pointer; box-shadow: none;
+}
+.trace-step:hover { background: var(--accent-soft); filter: none; box-shadow: none; }
+/* "You are here" — the trace step the user last opened stays marked. */
+/* The step the code viewer is CURRENTLY showing. A left bar carries the mark even
+ * when the row scrolls past the ring, and it reads at a glance in a 30-hop path. */
+.trace-step.sel {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent), inset 4px 0 0 var(--accent);
+}
+.trace-step.sel .trace-call { color: var(--accent-ink); font-weight: 600; }
+.trace-step.sel .trace-file { color: var(--accent-ink); }
+.trace-node { position: relative; width: 11px; height: 11px; justify-self: center; }
+.trace-node::before {
+  content: ''; position: absolute; inset: 0; border-radius: 50%;
+  border: 2px solid var(--accent); background: var(--surface);
+}
+.trace-node[data-role='entry']::before { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 0 10px var(--accent-glow); }
+.trace-node[data-role='target']::before { border-color: var(--danger); background: var(--danger); box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.14), 0 0 10px rgba(229, 72, 77, 0.5); }
+/* connecting line between nodes */
+.trace-step:not(:last-child) .trace-node::after {
+  content: ''; position: absolute; left: 50%; top: 11px; width: 2px; height: calc(100% + 16px);
+  transform: translateX(-50%); background: linear-gradient(var(--accent), var(--accent-2)); opacity: 0.55;
+}
+.trace-loc { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+/* Data-flow step: file:line on top, the call it flows into below, with an arrow. */
+.trace-file { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.trace-use { color: var(--accent-ink); }
+.trace-call { font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
+.trace-call::before { content: '↳'; margin-right: 5px; color: var(--accent-ink); font-weight: 600; }
+.trace-pkg { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
+
+/* --- collapsible data-flow sinks --- */
+.sink-item { border: 1px solid var(--line); border-radius: var(--radius-sm); margin-bottom: 8px; overflow: hidden; background: var(--surface); }
+.sink-head {
+  width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  background: var(--surface-2); border: none; cursor: pointer; text-align: left;
+  font: inherit; color: var(--text); box-shadow: none;
+}
+.sink-head:hover { background: var(--accent-soft); filter: none; box-shadow: none; }
+.sink-head[aria-expanded='true'] { border-bottom: 1px solid var(--line); }
+.sink-head .chev { color: var(--accent-ink); font-size: 12px; width: 12px; justify-self: center; }
+/* flex:1 + min-width:0 lets a long file path shrink and wrap instead of pushing
+ * the header (and the card) wider than its column. */
+.sink-head .sink-title { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.sink-head .sink-title .muted { font-family: var(--font-mono); font-size: 12px; }
+/* The vulnerable callee — what distinguishes two sinks that share a line. */
+.sink-head .sink-title .sink-callee { font-family: var(--font-mono); font-size: 12px; color: var(--accent-ink); }
+.sink-body { padding: 6px 12px 10px; }
+.sink-head .tag { margin-left: 4px; }
+/* This flow contains the step on screen — visible while the sink is still COLLAPSED,
+ * so the panel never hides the fact that the open file belongs to one of these. */
+.sink-item.showing { border-color: var(--accent); }
+.sink-item.showing > .sink-head { background: var(--accent-soft); }
+.showing-tag {
+  margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700;
+  background: var(--accent); color: #fff;
+}
+/* Runtime of a web sink — server (Node) vs client (browser). */
+.runtime-chip {
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700;
+  padding: 1px 7px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap;
+}
+.runtime-chip.server { background: #fbeedd; color: #92540a; border-color: #eec79a; }
+.runtime-chip.client { background: #e7f0fb; color: #1b5aa8; border-color: #b7d3f2; }
+.sink-triage { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 10px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+.sink-mark { cursor: pointer; background: transparent; font-weight: 600; box-shadow: none; }
+.sink-mark:hover:not(:disabled) { filter: none; box-shadow: none; background: var(--surface-2); }
+.sink-mark.on { box-shadow: 0 6px 16px -8px currentColor; }
+.sink-mark.on:hover:not(:disabled) { filter: brightness(1.06); }
+.sink-note-box { display: flex; flex-direction: column; gap: 6px; }
+.analyst-verdict { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
+.analyst-verdict h4 { font-size: 13px; }
+.sink-comments { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sink-comments li { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 6px 9px; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 12.5px; }
+.sink-comments .comment-body { white-space: pre-wrap; word-break: break-word; }
+.link-btn { background: transparent; border: none; box-shadow: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; }
+.link-btn:hover:not(:disabled) { color: var(--danger); background: transparent; box-shadow: none; filter: none; }
+.sink-note { width: 100%; min-height: 42px; resize: vertical; font: inherit; font-size: 12.5px; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); }
+.sink-note:focus { outline: none; border-color: var(--accent); }
+
+/* --- triage panel --- */
+.triage h4 { margin: 16px 0 8px; }
+.vex-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.vex-opt { background: var(--surface); font-weight: 600; box-shadow: none; }
+.vex-opt:hover:not(:disabled) { filter: none; background: var(--surface-2); box-shadow: none; }
+.vex-opt.on { box-shadow: 0 6px 16px -8px currentColor; }
+.vex-opt.on:hover:not(:disabled) { filter: brightness(1.06); }
+.comment-box { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.comment-box textarea { min-height: 52px; margin: 0; }
+.comment-body { display: block; white-space: pre-wrap; }
+.timeline li.comment { border-left-color: var(--accent); }
+.timeline li.comment::before { background: var(--line-strong); }
+.timeline { list-style: none; padding: 0; margin: 8px 0 0; }
+.timeline li { border-left: 2px solid var(--line); padding: 2px 0 12px 12px; margin-left: 4px; position: relative; }
+.timeline li::before { content: ''; position: absolute; left: -5px; top: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent-glow); }
+
+/* --- deep-analysis progress modal --- */
+/* The signature trace made literal: a teal signal runs across the top edge, the
+   progress bar IS the trace advancing, and the current step pulses like a live
+   probe. Light-only, matching the console. */
+.analysis-overlay {
+  position: fixed; inset: 0; z-index: 60;
+  /* Sit near the TOP of the viewport, not vertically centered: on a long package
+     list the centered modal landed below the fold. Top-aligned + a small offset
+     keeps it visible without scrolling; the overlay scrolls internally if the
+     modal is ever taller than the viewport. */
+  display: grid; align-items: start; justify-items: center;
+  padding: 7vh 24px 24px; overflow-y: auto;
+  background: rgba(14, 17, 23, 0.5); backdrop-filter: blur(3px);
+  animation: overlay-in 0.18s ease both;
+}
+@keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
+
+.analysis-modal {
+  position: relative; overflow: hidden;
+  width: min(500px, 100%);
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--elev-3);
+  padding: 24px 26px 26px;
+  animation: rise 0.4s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+.analysis-modal::before { /* the trace */
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent) 12%, var(--accent-2) 50%, var(--accent) 88%, transparent);
+  box-shadow: 0 0 14px var(--accent-glow);
+}
+.am-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+/* The Marabou mark, breathing while the probe runs — the trace made a creature. */
+.am-brand { display: inline-flex; align-items: center; gap: 9px; }
+.am-logo {
+  width: 26px; height: 26px; object-fit: contain; flex: none;
+  animation: am-breathe 2.6s ease-in-out infinite;
+}
+@keyframes am-breathe {
+  0%, 100% { transform: scale(1); filter: drop-shadow(0 0 2px var(--accent-glow)); }
+  50% { transform: scale(1.1); filter: drop-shadow(0 0 11px var(--accent-glow)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .am-logo { animation: none; filter: drop-shadow(0 0 6px var(--accent-glow)); }
+}
+.am-count { font-family: var(--font-mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Elapsed-time readout (deep analysis row + modal). Tabular so it doesn't jitter. */
+.elapsed { font-family: var(--font-mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Total-time readout — the WHOLE deep-analysis run (all packages). Accent-tinted
+   so it reads as the primary clock next to the muted per-package elapsed. */
+.am-total { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent-soft); }
+.am-total-label { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent-ink); font-weight: 600; }
+.am-total .elapsed { color: var(--accent-ink); font-size: 13px; font-weight: 700; }
+/* Global spec-library filter bar + pager. */
+.spec-filter { margin-bottom: 12px; align-items: center; gap: 12px; }
+.spec-search {
+  flex: 1; max-width: 460px; padding: 8px 11px; font: inherit;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text);
+}
+.spec-search::placeholder { color: #a8afba; }
+.spec-search:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.spec-pager { margin-top: 12px; align-items: center; }
+/* Cancel button — danger-tinted so "stop the analysis" reads clearly. */
+.cancel-btn { color: var(--danger); border-color: rgba(229, 72, 77, 0.4); }
+.cancel-btn:hover:not(:disabled) { color: var(--danger); background: rgba(229, 72, 77, 0.1); border-color: var(--danger); }
+.am-pkg {
+  font-family: var(--font-mono); font-size: 20px; font-weight: 600; letter-spacing: -0.01em;
+  color: var(--text); word-break: break-all; margin: 10px 0 18px;
+}
+
+/* progress trace bar */
+.am-track {
+  position: relative; height: 8px; border-radius: 99px;
+  background: var(--surface-2); border: 1px solid var(--line); overflow: hidden;
+}
+.am-fill {
+  height: 100%; border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  box-shadow: 0 0 12px var(--accent-glow);
+  transition: width 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.am-track.indeterminate .am-fill { /* no known %: a signal scanning across */
+  position: absolute; top: 0; width: 40%;
+  animation: am-scan 1.3s cubic-bezier(0.5, 0, 0.5, 1) infinite;
+}
+@keyframes am-scan { 0% { left: -44%; } 100% { left: 104%; } }
+
+/* step list — the trace passing through each phase */
+.am-phases { list-style: none; margin: 20px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.am-phases li { display: flex; align-items: center; gap: 11px; font-size: 13.5px; color: var(--muted); }
+.am-phases li.current { color: var(--text); font-weight: 500; }
+.am-dot { width: 14px; height: 14px; flex: none; display: grid; place-items: center; }
+.am-dot::before { content: ''; width: 7px; height: 7px; border-radius: 99px; background: var(--line-strong); transition: background 0.2s ease; }
+.am-phases li.done .am-dot::before { background: var(--accent); }
+.am-phases li.current .am-dot::before { background: var(--accent); animation: am-pulse 1.5s ease-out infinite; }
+@keyframes am-pulse {
+  0% { box-shadow: 0 0 0 0 var(--accent-glow); }
+  70% { box-shadow: 0 0 0 7px rgba(16, 183, 166, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(16, 183, 166, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+
+/* --- Spec-writing reference (SpecFieldsHelp) ------------------------------ */
+.spec-help h4 { font-size: 0.95rem; color: var(--text, #1a1f2b); }
+.spec-help-table { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
+.spec-help-table th {
+  text-align: left; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em;
+  color: #6E7686; border-bottom: 1px solid #e3e6ec; padding: 6px 10px 6px 0; font-weight: 600;
+}
+.spec-help-table td { padding: 9px 10px 9px 0; border-bottom: 1px solid #f0f2f6; vertical-align: top; }
+.spec-help-table td:first-child { white-space: nowrap; }
+.spec-help-table .req { font-size: 0.72rem; color: #b4472e; font-weight: 600; }
+.spec-help-code {
+  background: #f7f8fa; border: 1px solid #e3e6ec; border-radius: 6px; padding: 12px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem;
+  line-height: 1.5; overflow-x: auto; white-space: pre; margin: 0;
+}
+.spec-help-list { margin: 0; padding-left: 18px; }
+.spec-help-list li { margin-bottom: 7px; line-height: 1.5; }
+
+/* --- enriched flow graph ---------------------------------------------------
+   One visual rule carries the whole page: SOLID GREY is what Jelly observed in
+   the JavaScript, DASHED TEAL is what a Marabou model asserts. It is the same
+   grammar TaintFlow already uses for bridged hops, so the distinction does not
+   have to be relearned here. */
+
+.flow-canvas { height: 620px; }
+.flow-empty { display: grid; place-items: center; height: 200px; }
+
+/* Legend swatches — a line, because the distinction being taught is a LINE
+   style (solid vs dashed), not a fill. */
+.flow-key {
+  display: inline-block; width: 22px; height: 0; vertical-align: middle;
+  margin-right: 6px; border-top-width: 2px;
+}
+.flow-key-jelly { border-top: 2px solid #7a8290; }
+/* The exact stroke `flow.ts` draws (MARABOU), not the theme accent — the legend
+   must show the colour the edges really have. */
+.flow-key-marabou { border-top: 2px dashed #10b7a6; }
+.flow-key-path { border-top: 3.5px solid var(--danger); }
+/* A Marabou edge on this finding's path: ORIGIN decides the colour, always, so it
+   stays teal and only gains the path's weight. (It used to turn red — the path
+   colour won — which made a modelled hop look like an observed one.) */
+.flow-key-path-marabou { border-top: 3.5px dashed #10b7a6; }
+
+/* Two-line edge label: the call as written, then caller + exact span. HTML (not
+   ReactFlow's single SVG text run) so both lines and the code font fit. */
+.flow-edge-label {
+  position: absolute; pointer-events: all; max-width: 210px;
+  padding: 2px 6px; border: 1.5px dashed var(--line-strong); border-radius: 6px;
+  background: var(--surface); color: var(--text); font-size: 9px; line-height: 1.35;
+  text-align: center; overflow-wrap: anywhere; white-space: normal;
+  /* Enlargeable from the corner; `overflow` must not be visible for `resize`. */
+  resize: both; overflow: auto; min-width: 60px;
+}
+.flow-edge-label.openable { cursor: pointer; }
+.flow-edge-label.openable:hover { background: var(--accent-soft); }
+.flow-edge-label .muted { font-size: 8.5px; }
+
+/* "The path goes on through an import" — a way to the dependency graph. */
+.flow-continue {
+  display: block; margin: 6px auto 0; padding: 1px 8px; font-size: 10px;
+  border: 1px dashed var(--danger); border-radius: 10px;
+  background: transparent; color: var(--danger); cursor: pointer;
+}
+.flow-continue:hover { background: var(--accent-soft); }
+
+.flow-sites { margin: 0 0 8px; padding-left: 16px; }
+
+/* Resizable nodes: the body fills whatever size the reader gives the node. */
+.flow-node-body { width: 100%; height: 100%; overflow: auto; }
+
+/* A definition box in parts: where (small, muted), the datum (code), a detail. */
+.def-node { text-align: left; white-space: normal; line-height: 1.3; }
+.def-node-where {
+  display: flex; justify-content: space-between; gap: 6px; align-items: baseline;
+  font-size: 9px; color: var(--muted); font-weight: 400;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08); padding-bottom: 3px; margin-bottom: 4px;
+}
+.def-node-kind { text-transform: uppercase; letter-spacing: 0.04em; font-size: 8.5px; font-weight: 600; }
+.def-node-title { font-size: 12px; color: var(--text); }
+.def-node-detail { font-size: 10px; color: var(--text-2); margin-top: 3px; font-weight: 400; }
+
+/* The graph legend: folds to one line; boxes are miniatures of the nodes. */
+.flow-legend { margin-bottom: 8px; }
+.flow-legend-toggle {
+  background: transparent; border: 0; padding: 0; color: var(--text-2); font-size: 11px; cursor: pointer;
+}
+.flow-legend-toggle:hover { color: var(--text); }
+.flow-legend-body {
+  display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2);
+}
+.flow-legend-group { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.flow-legend-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); width: 100%; }
+.flow-legend-tag {
+  display: inline-block; padding: 0 5px; border: 1px solid var(--line-strong); border-radius: 4px;
+  font-size: 9.5px; background: var(--surface); margin-right: 4px;
+}
+.flow-key-sink { border: 2px solid var(--danger); border-radius: 3px; height: 8px; }
+.flow-resize-line { border-color: #10b7a6 !important; }
+.flow-resize-handle { width: 8px !important; height: 8px !important; border-radius: 2px; }
+
+/* Full-screen graph: the canvas takes the space; provenance + code sit beside
+   it, because the page they normally live on is under the overlay. */
+.flow-fullscreen .flow-fs-body {
+  flex: 1; min-height: 0; display: grid; gap: 0;
+  /* Overridden inline with the reader's own width: graph · grip · code. */
+  grid-template-columns: minmax(0, 1fr) 10px 620px; grid-template-rows: minmax(0, 1fr);
+}
+.flow-fullscreen .flow-fs-body > :first-child { margin-right: 12px; }
+/* The grip: a full-height hit area with a visible line down its middle. */
+.flow-fs-grip {
+  cursor: col-resize; position: relative; touch-action: none;
+}
+.flow-fs-grip::before {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+  transform: translateX(-50%); border-radius: 2px; background: var(--line-strong);
+}
+.flow-fs-grip:hover::before, .flow-fs-grip:active::before { background: var(--accent); width: 4px; }
+.flow-fullscreen .flow-canvas { height: 100%; min-height: 360px; }
+.flow-fs-side { min-height: 0; overflow: auto; }
+.flow-fs-side > .card { margin: 0; }
+@media (max-width: 900px) {
+  /* Stacked: the grip has nothing to resize, so it is hidden. */
+  .flow-fullscreen .flow-fs-body {
+    grid-template-columns: 1fr !important; grid-template-rows: minmax(360px, 1fr) auto; gap: 12px;
+  }
+  .flow-fullscreen .flow-fs-body > :first-child { margin-right: 0; }
+  .flow-fs-grip { display: none; }
+}
+.flow-sites li { margin: 2px 0; overflow-wrap: anywhere; }
+
+/* A selected technique chip. Reuses the accent the rest of the app uses for
+   "this is the thing you picked". */
+.tag.sel { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+
+/* One justification for one element, in the provenance panel. Several can apply
+   to the same edge, so they are separated rather than run together. */
+.enrichment { border-left: 2px solid var(--line-strong); padding-left: 10px; }
+.enrichment:first-of-type { border-left-color: var(--accent); }
+
+/* The cited guarantee, quoted verbatim from the registry. Styled as a QUOTE
+   because that is what it is — a claim the reader can go and verify, not
+   Marabou's own prose. */
+.guarantee {
+  margin: 2px 0 6px; padding: 6px 10px; border-left: 2px solid var(--accent);
+  background: var(--surface-2); color: var(--text-2); font-style: italic;
+}
+
+/* A bounded/degraded view says so. Never a silent cap. */
+.flow-note {
+  background: #fdf6e3; border: 1px solid #ecd9a0; color: #7a5c12;
+  padding: 8px 10px; border-radius: var(--radius-sm);
+}
+
+/* --- Scan log ------------------------------------------------------------
+   A log is read by scanning it, so rows are dense and monospace, and the
+   level/actor columns are fixed-width so the eye can run down them. */
+.logview {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.logview.raw {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 70vh;
+  overflow: auto;
+  white-space: pre;
+  background: var(--panel);
+}
+.logrow {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.logrow:last-child {
+  border-bottom: none;
+}
+.logrow-level {
+  flex: 0 0 44px;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+.logrow-actor {
+  flex: 0 0 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.logrow-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+.logrow-cmd {
+  margin: 6px 0 0 52px;
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--panel);
+}
+.logrow-cmd pre,
+.logrow-detail {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 11px;
+  color: var(--muted);
+}
+.logrow-detail {
+  margin-left: 52px;
+  padding: 6px 10px;
+  background: var(--panel);
+  border-radius: 4px;
+}
+
+/* Global spec library: per-spec enable switch. A disabled row stays readable but recedes. */
+.spec-switch {
+  appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; vertical-align: middle;
+  position: relative; width: 30px; height: 17px; border-radius: 999px;
+  background: var(--muted); opacity: 0.55; transition: background 0.15s, opacity 0.15s;
+}
+.spec-switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+  border-radius: 50%; background: #fff; transition: transform 0.15s;
+}
+.spec-switch:checked { background: var(--accent); opacity: 1; }
+.spec-switch:checked::after { transform: translateX(13px); }
+.spec-switch:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+tr.spec-disabled td:not(:first-child):not(:last-child) { opacity: 0.5; }
+@media (prefers-reduced-motion: reduce) { .spec-switch, .spec-switch::after { transition: none; } }

@@ -1,0 +1,47 @@
+import { HintsJSON } from "../typings/hints";
+import { FilePath } from "../misc/util";
+import { GlobalState } from "../analysis/globalstate";
+import { Hints } from "./hints";
+import { ApproxDiagnostics } from "./diagnostics";
+export declare class ProcessManager {
+    readonly a: GlobalState;
+    private readonly p;
+    readonly hints: Hints;
+    numExecutions: number;
+    numForced: number;
+    numForcedExceptions: number;
+    numModuleExceptions: number;
+    numStaticFunctions: number;
+    staticModuleLoads: {
+        commonjs: Map<string, Set<string>>;
+        module: Map<string, Set<string>>;
+    };
+    approxTime: bigint;
+    totalCodeSize: number;
+    private resultPromiseResolve;
+    private timer;
+    private childGone;
+    private stopping;
+    private budgetSpent;
+    private readonly phaseTimer;
+    numModuleTimeouts: number;
+    numModulesSkippedOutOfTime: number;
+    private moduleWatchdog;
+    constructor(a?: GlobalState);
+    private settle;
+    private markChildGone;
+    get died(): boolean;
+    analyzeFiles(files: Array<string>): Promise<void>;
+    stop(): void;
+    execute(file: FilePath): Promise<void>;
+    private moduleBudgetMs;
+    private phaseRemainingMs;
+    private phaseBudgetExceeded;
+    private spendBudget;
+    get stoppedEarly(): boolean;
+    add(newHints: HintsJSON): void;
+    printDiagnostics(): void;
+    getDiagnostics(): ApproxDiagnostics;
+    private getStaticFunctionsVisited;
+    saveDiagnosticsToFile(file: string): void;
+}

@@ -1,0 +1,20 @@
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      lodash-legacy:
+        specifier: npm:lodash@4.17.20
+        version: lodash@4.17.20
+
+packages:
+  lodash@4.17.20:
+    resolution: {integrity: sha512-placeholder}
+  transitive-lib@1.0.0:
+    resolution: {integrity: sha512-placeholder}
+
+snapshots:
+  lodash@4.17.20:
+    dependencies:
+      transitive-lib: 1.0.0
+  transitive-lib@1.0.0: {}

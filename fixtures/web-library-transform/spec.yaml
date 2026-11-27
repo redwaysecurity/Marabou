@@ -1,0 +1,9 @@
+# Hermetic fixture spec — node-forge ASN.1 DoS on a crafted DER (CVE-2025-12816 family)
+- advisoryId: TEST-node-forge-asn1
+  package: node-forge
+  versionRange: "<1.3.2"
+  vulnerableSymbol: "forge.asn1.fromDer/validate — parses an attacker-controlled DER buffer"
+  apiPattern:
+    - "call <node-forge>.asn1.fromDer"
+    - "call <node-forge>.asn1.validate"
+    - "call <node-forge>.default.asn1.fromDer"

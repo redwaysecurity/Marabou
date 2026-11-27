@@ -1,0 +1,27 @@
+# Vulnerable-function spec — js-yaml quadratic CPU in !!omap resolution (GHSA-5p4m-2wfm-xmqj)
+#
+# resolveYamlOmap() enforces key uniqueness with a linear objectKeys.indexOf() inside the
+# per-element loop, making !!omap resolution O(n²) in the entry count. A modestly sized
+# document burns disproportionate CPU inside yaml.load() (CWE-407). This is the 3.x/4.x
+# advisory for the CVE-2026-59870 fix that was not backported. Fixed in 3.15.1 / 4.3.1.
+#   Advisory: https://github.com/advisories/GHSA-5p4m-2wfm-xmqj
+
+- advisoryId: GHSA-5p4m-2wfm-xmqj
+  aliases: []
+  package: js-yaml
+  versionRange: ">=3.0.0 <3.15.1 || >=4.0.0 <4.3.1"
+  vulnerableSymbol: "yaml.load()/loadAll() — quadratic CPU (CWE-407) resolving an !!omap with many entries"
+  apiPattern:
+    - "call <js-yaml>.load"
+    - "call <js-yaml>.loadAll"
+    - "call <js-yaml>.safeLoad"
+    - "call <js-yaml>.safeLoadAll"
+    - "call <js-yaml>.default.load"
+    - "call <js-yaml>.default.loadAll"
+    - "call <js-yaml>.default.safeLoad"
+    - "call <js-yaml>.default.safeLoadAll"
+  notes: >
+    EXPLOITABLE when the YAML DOCUMENT is attacker-supplied and the default schema is in use
+    (!!omap is a core tag, so no opt-in is required). Dumping is unaffected — only the load
+    side resolves tags. Taint CONFIRMS when user input reaches the document argument.
+    Fix: js-yaml >= 3.15.1 (3.x) / >= 4.3.1 (4.x).

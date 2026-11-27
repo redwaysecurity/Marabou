@@ -1,0 +1,91 @@
+# Vulnerable-function spec — next/og ImageResponse RCE via attacker-controlled SVG content (GHSA-vcvr-r3jv-pc5j)
+#
+# The Node.js `ImageResponse` implementation from `next/og` (bundled @vercel/og:
+# satori + resvg) is affected by an upstream vulnerability (satori
+# GHSA-wx4j-mvgx-mqwp; reliance on a vulnerable component, CWE-1395). Passing
+# attacker-controlled values into SVG content, attributes or styles during image
+# generation can lead to remote code execution. The Edge implementation is not
+# affected. Fixed in 16.3.6.
+#   Advisory: https://github.com/advisories/GHSA-vcvr-r3jv-pc5j
+
+- advisoryId: GHSA-vcvr-r3jv-pc5j
+  aliases: []
+  package: next
+  versionRange: ">=16.2.0 <16.3.6"
+  vulnerableSymbol: "next/og ImageResponse (Node.js runtime, bundled @vercel/og/satori) — RCE when attacker-controlled values reach SVG content/attributes/styles (CWE-1395)"
+  description: |
+    The Node.js `ImageResponse` implementation from `next/og` is affected by
+    an upstream vulnerability (satori advisory GHSA-wx4j-mvgx-mqwp) that can
+    lead to remote code execution. Affected applications pass
+    attacker-controlled values into SVG content, attributes, or styles during
+    image generation. The advisory's example:
+
+        import { ImageResponse } from 'next/og'
+
+        export async function GET(request: Request) {
+          const value = new URL(request.url).searchParams.get('value') ?? ''
+          return new ImageResponse(
+            <svg width="1200" height="630">
+              <title>{value}</title>
+            </svg>
+          )
+        }
+
+    Applications using the Edge `ImageResponse` implementation, or that do not
+    pass attacker-controlled values into SVG content, attributes or styles,
+    are not affected.
+
+    Verified in 16.2.10. `og.js` is
+    `module.exports = require('./dist/server/og/image-response')`, and
+    `dist/server/og/image-response.js` picks the implementation by runtime
+    and forwards the constructor arguments to it unchanged:
+
+        function importModule() {
+            return import(process.env.NEXT_RUNTIME === 'edge'
+                ? 'next/dist/compiled/@vercel/og/index.edge.js'
+                : 'next/dist/compiled/@vercel/og/index.node.js');
+        }
+        class ImageResponse extends Response {
+            constructor(...args){
+                ...
+                const OGImageResponse = (await importModule()).ImageResponse;
+                const imageResponse = new OGImageResponse(...args);
+
+    The bundled package is `@vercel/og` 0.11.1
+    (`dist/compiled/@vercel/og/package.json`), whose `index.node.js` embeds
+    satori and ships `resvg.wasm`. The flaw itself is inside that compiled
+    bundle and was not located there; only the entry point and the
+    Node-vs-Edge selection that the advisory relies on are verified.
+    `ImageResponse` is exported only by `next/og`: the `next/server` export of
+    the same name throws ("ImageResponse moved from next/server to next/og").
+
+    Preconditions: the code runs on the Node.js runtime (the default for
+    route handlers and metadata image files; `export const runtime = 'edge'`
+    selects the unaffected build); the JSX passed to `ImageResponse` contains
+    an `<svg>` element (or SVG attributes / styles) into which a request- or
+    user-derived value flows: query parameters, route params, or database
+    content written by users (post titles, user names). Plain HTML-like
+    elements with text are not what the advisory describes.
+
+    How to assess reachability: look for `new ImageResponse(...)` in route
+    handlers (`app/**/route.tsx`) and metadata image files
+    (`opengraph-image.tsx`, `twitter-image.tsx`, `icon.tsx`), then check
+    whether the element tree contains SVG whose children, attributes or
+    styles are dynamic. Enable --taint to see whether a user-input source
+    reaches the constructor argument.
+
+    Fixed in next 16.3.6.
+  apiPattern:
+    - "call <next/og>.ImageResponse"
+    - "import <next/og>"
+  notes: >
+    Importable surface, so it is patterned on the module instead of the coarse
+    import <next/*>: `call <next/og>.ImageResponse` matches `new ImageResponse(...)` (Jelly's
+    call pattern covers new-expressions) and `import <next/og>` is kept as the sound
+    presence fallback for re-exports or wrappers the call pattern might miss; an app that
+    never imports next/og cannot reach the Node ImageResponse. No requiresFeature.
+    EXPLOITABLE when an attacker-controlled value is rendered into SVG content, attributes
+    or styles in the element passed to ImageResponse on the Node.js runtime; Edge-runtime
+    routes are not affected. Taint CONFIRMS when user input reaches the ImageResponse
+    argument, but cannot tell SVG from non-SVG markup or Node from Edge, so review the
+    JSX. Fix: next >= 16.3.6.

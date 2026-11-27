@@ -1,0 +1,80 @@
+# Vulnerable-function spec — Nx OS command injection via git revisions and remote refs (GHSA-w2vw-w76x-qr89)
+#
+# Nx builds `git merge-base` / `git diff` / `git show` and the `nx import` git
+# operations as SHELL command strings with the revision, ref or branch name
+# interpolated. A value such as `$(…)` in nx.json's `defaultBase`, in
+# NX_BASE / NX_HEAD, or in a remote branch name is executed by the shell
+# (CWE-78/88). Fixed in 22.7.8 and 23.1.1. No CVE assigned.
+#   Advisory: https://github.com/advisories/GHSA-w2vw-w76x-qr89
+
+- advisoryId: GHSA-w2vw-w76x-qr89
+  aliases: []
+  package: nx
+  versionRange: ">=14.0.0 <22.7.8 || >=23.0.0 <23.1.1"
+  vulnerableSymbol: "Nx `affected` commands (getMergeBase / getFilesUsingBaseAndHead / git show) and `nx import` (GitRepository) — git arguments interpolated into shell command strings (CWE-78/88)"
+  description: |
+    Nx core runs several git commands by building a command line as a string
+    and executing it through a shell. Values that are supposed to be git
+    revisions, refs or branch names are interpolated into that string, so shell
+    syntax inside them is executed. Two entry points are attacker-reachable:
+
+    - `affected` commands (`nx affected`, `nx show projects --affected`, …): the
+      base/head revisions come from `nx.json` (`defaultBase` /
+      `affected.defaultBase`) or the `NX_BASE` / `NX_HEAD` environment
+      variables. A pull request that changes nothing but `nx.json` is enough to
+      run code on a CI runner with that job's credentials.
+    - `nx import`: a branch name advertised by the remote repository is fed
+      back into `git fetch` / `git checkout` / `git config`.
+
+    Verified in nx 22.7.1; the same statements are present in the installed
+    23.0.1 (identical line numbers in command-line-utils.js, different ones in
+    file-utils.js and git-utils.js).
+    `dist/src/utils/command-line-utils.js`:
+
+        // line 30
+        return nxJson.defaultBase ?? nxJson.affected?.defaultBase ?? 'main';
+        // lines 79-88: nxArgs.base = process.env.NX_BASE; nxArgs.head = process.env.NX_HEAD;
+        // line 202
+        return (0, child_process_1.execSync)(`git merge-base "${base}" "${head}"`, {
+        // line 228
+        return parseGitOutput(`git diff --name-only --no-renames --relative "${base}" "${head}"`);
+
+    The double quotes do not help: a POSIX shell still performs `$(...)`
+    command substitution inside them. `dist/src/project-graph/file-utils.js:92`
+    does the same for file contents:
+
+        (0, child_process_1.execSync)(`git show ${revision}:${filePathInGitRepository}`, {
+
+    For `nx import`, `dist/src/utils/git-utils.js` (class `GitRepository`, line
+    31) interpolates every argument, for example lines 49, 79 and 82:
+
+        `git config --add remote.${remoteName}.fetch "+refs/heads/${branch}:refs/remotes/${remoteName}/${branch}"`
+        `git fetch ${remote}${ref ? ` ${ref}` : ''}`
+        `git checkout ${opts.new ? '-b ' : ' '}${branch}${opts.base ? ' ' + opts.base : ''}`
+
+    and `dist/src/command-line/import/import.js` takes the branch from
+    `sourceGitClient.listBranches()` (line 134, i.e. `git ls-remote --heads`)
+    and passes it to `addFetchRemote` / `fetch` / `checkout` (lines 185-191).
+
+    How to assess reachability: this is Nx CLI behaviour, not an API an
+    application calls, and `nx` is a dev/build dependency that never ships in a
+    bundle. Exposure is operational: does CI (or a developer) run `nx affected`
+    / `nx show projects --affected` on a checkout whose `nx.json` an untrusted
+    contributor can change (fork pull requests), or with `NX_BASE` / `NX_HEAD`
+    taken from untrusted input; does anyone run `nx import` against a
+    repository they do not control.
+
+    Fixed in nx 22.7.8 and 23.1.1.
+  apiPattern:
+    - "import <nx>"
+    - "import <nx/*>"
+  informational: true
+  notes: >
+    PACKAGE-LEVEL on purpose. The vulnerable code runs inside the Nx CLI (`nx affected`,
+    `nx show projects --affected`, `nx import`), not through an API the application calls —
+    there is no call site to match and no argument for the taint pass to follow, so a
+    function-level pattern would be fiction and the version match plus HOW Nx is run is the
+    signal. Highest risk: CI that runs `affected` commands on pull requests from forks
+    (attacker-controlled nx.json `defaultBase`). Until upgraded, treat nx.json from untrusted
+    sources as executable, and do not run `nx import` against untrusted repositories. Fix:
+    nx >= 22.7.8 / >= 23.1.1.

@@ -1,0 +1,6 @@
+{
+  "name": "web-sveltekit-vulnerable-app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "lodash": "4.17.15", "@sveltejs/kit": "2.5.0", "svelte": "4.2.0" }
+}

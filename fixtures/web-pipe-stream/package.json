@@ -1,0 +1,2 @@
+{ "name":"web-pipe-stream","version":"1.0.0","private":true,"main":"src/server.js",
+  "dependencies":{"express":"4.18.0","tar":"6.1.8"} }

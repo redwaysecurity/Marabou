@@ -1,0 +1,31 @@
+# Curated vulnerable-function specs for the fixture app.
+# Demonstrates the verdict ladder: _.template is reachable, _.merge is used-in-app
+# (called in app code with no traced path), cloneDeep is loaded-but-never-named: in
+# the engine's bare default scope (Jelly never looks inside lodash) it is unknown; in
+# the per-package scope the surfaces run it is not-reachable by the API-absence proof
+# (`cloneDeep` is spelled nowhere in the app). The load-closure proof (a package that
+# cannot load at all) is not exercised here.
+
+- advisoryId: GHSA-35jh-r3h4-6jhm
+  aliases: [CVE-2021-23337]
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.template (command injection via template options)"
+  apiPattern: "call <lodash>.template"
+  notes: "Reachable: used by renderGreeting, called from bootstrap() at startup."
+
+- advisoryId: GHSA-p6mc-m468-83gw
+  aliases: [CVE-2020-8203]
+  package: lodash
+  versionRange: "<4.17.20"
+  vulnerableSymbol: "_.merge (prototype pollution)"
+  apiPattern: "call <lodash>.merge"
+  notes: "Used only by unusedDangerous(), which is exported but never called."
+
+- advisoryId: MARABOU-DEMO-CLONEDEEP
+  aliases: []
+  package: lodash
+  versionRange: "<4.17.21"
+  vulnerableSymbol: "_.cloneDeep (hypothetical)"
+  apiPattern: "call <lodash>.cloneDeep"
+  notes: "Package is loaded but this API is never named anywhere in the app -> unknown in the bare default scope, not-reachable (API-absence proof) per package."

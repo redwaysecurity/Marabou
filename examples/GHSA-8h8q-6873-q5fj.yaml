@@ -1,0 +1,18 @@
+# Vulnerable-function spec — next (GHSA-8h8q-6873-q5fj)
+#
+# Next.js Vulnerable to Denial of Service with Server Components
+#   Advisory: https://github.com/advisories/GHSA-8h8q-6873-q5fj
+
+- advisoryId: GHSA-8h8q-6873-q5fj
+  aliases: []
+  package: next
+  versionRange: ">=13.0.0 <15.5.16 || >=16.0.0 <16.2.5"
+  vulnerableSymbol: "Next.js framework runtime — Next.js Vulnerable to Denial of Service with Server Components"
+  apiPattern:
+    - "import <next/*>"
+  requiresFeature: app-router
+  notes: >
+    DoS with Server Components: a crafted request causes excessive CPU in RSC deserialization
+    (React core); pure App Router server runtime. Exposed by the Next.js server
+    runtime/config, not by importing a next/* module → keep import <next/*> (informational);
+    narrowing would risk a false negative. Fix: upgrade Next.js per the advisory.

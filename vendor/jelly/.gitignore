@@ -1,0 +1,16 @@
+node_modules/
+# /lib/ is intentionally TRACKED here: this is a vendored dependency, so the
+# built output must be present in a fresh clone for `npm install` to work
+# without TypeScript or this package's devDependencies.
+/tmp/
+/dist/
+/.idea/
+
+# data-flow exporter test fixture: a tiny vendored dependency, kept in-tree so
+# the cross-package test needs no install
+!tests/dataflow/**/node_modules/
+
+# AST cache test fixture: a tiny vendored dependency kept in-tree
+!tests/parsecache/**/node_modules/
+# fork-fix regression fixture: a tiny vendored .ts dependency and a stand-in lodash
+!tests/forkfixes/**/node_modules/
