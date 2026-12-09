@@ -137,5 +137,16 @@ export interface ReachabilityFinding {
    * load outside the package itself. Absent for every other verdict, including
    * a `not-reachable` from the load-closure proof (the package cannot load).
    */
-  apiAbsenceProof?: { names: string[]; filesScanned: number };
+  apiAbsenceProof?: { names: string[]; filesScanned: number; bindings?: string[] };
+  /**
+   * Which STATIC proof decided a `not-reachable`, when one did: the load closure
+   * (`static-load`: the app cannot load the package at all) or the API-absence
+   * proof (`api-absence`: it loads, but nothing names the vulnerable member) or
+   * the binding-absence proof (`binding-absence`: it loads, but no binding of
+   * the module is called/rendered the way a pattern with no member name says).
+   * Absent on every other verdict. A static-load conclusion is a package-presence
+   * fact, not a matched call: both surfaces mark it `informational` and do not
+   * count the run as reduced on its account.
+   */
+  provedBy?: 'static-load' | 'api-absence' | 'binding-absence';
 }

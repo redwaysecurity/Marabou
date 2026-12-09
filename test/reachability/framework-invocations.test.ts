@@ -1268,3 +1268,25 @@ describe('scanFrameworkInvocations — Formik', () => {
     expect(edges).toEqual([]);
   });
 });
+
+describe("'use server' module exports are framework-invoked (Server Functions)", () => {
+  it('every exported function of a use-server module gets an edge from the module scope; constants and non-directive files do not', async () => {
+    const edges = await scanWithDeps(
+      {
+        'app/actions.js': "'use server';\nexport async function save(formData) {}\nexport const remove = async (id) => {};\nexport const LIMIT = 10;\nasync function helper() {}\nexport default async function submit() {}\n",
+        'app/plain.js': "export async function notAnAction() {}\n",
+        // A comment mentioning the directive is not the directive.
+        'app/comment.js': "// this file has no 'use server'\nexport async function alsoNot() {}\n",
+      },
+      ['next'],
+    );
+    const server = edges.filter((e) => e.model.trigger.kind === 'use-server-export');
+    expect(server.map((e) => `${path.basename(e.callee.file)}:${e.callee.startLine}`).sort()).toEqual(['actions.js:2', 'actions.js:3', 'actions.js:6']);
+    expect(server.every((e) => path.basename(e.caller.file) === 'actions.js')).toBe(true);
+  });
+
+  it('is gated on next being a declared dependency', async () => {
+    const edges = await scanWithDeps({ 'app/actions.js': "'use server';\nexport async function save() {}\n" }, ['react']);
+    expect(edges.filter((e) => e.model.trigger.kind === 'use-server-export')).toEqual([]);
+  });
+});

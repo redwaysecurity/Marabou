@@ -508,6 +508,55 @@ describe('platform routes', () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it('persists maxScopePackages, rejects a negative one, and 0 means no cap', async () => {
+    const bad = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { maxScopePackages: -1 } });
+    expect(bad.statusCode).toBe(400);
+    const patched = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { maxScopePackages: 7 } });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().maxScopePackages).toBe(7);
+    // The fixture's lodash scope is one package, so a cap of 7 caps nothing.
+    await app.inject({ method: 'POST', url: '/api/analyze', payload: { projectId, package: 'lodash' } });
+    await new Promise((r) => setImmediate(r));
+    expect((lastRunnerParams as { scopeCap?: unknown } | undefined)?.scopeCap).toBeUndefined();
+    const zero = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { maxScopePackages: 0 } });
+    expect(zero.json().maxScopePackages).toBe(0);
+    await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { maxScopePackages: null } });
+  });
+
+  it('persists runtimeScripts, rejects a non-array, and hands them to the runner on the next analysis', async () => {
+    const bad = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { runtimeScripts: 'serve' } });
+    expect(bad.statusCode).toBe(400);
+    const patched = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { runtimeScripts: ['serve', ' serve ', ''] } });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().runtimeScripts).toEqual(['serve']);
+    await app.inject({ method: 'POST', url: '/api/analyze', payload: { projectId, package: 'lodash' } });
+    await new Promise((r) => setImmediate(r));
+    expect((lastRunnerParams as { runtimeScripts?: string[] } | undefined)?.runtimeScripts).toEqual(['serve']);
+    await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { runtimeScripts: [] } });
+  });
+
+  it('persists storageSources (default on), rejecting a non-boolean', async () => {
+    expect((await app.inject({ method: 'GET', url: `/api/projects/${projectId}` })).json().storageSources).toBe(true);
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { storageSources: 'no' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { storageSources: false } })).json().storageSources).toBe(false);
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { storageSources: true } })).json().storageSources).toBe(true);
+  });
+
+  it('persists scriptAnalysis (opt-in phase B), rejecting unknown values', async () => {
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { scriptAnalysis: 'always' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { scriptAnalysis: 'analyze' } })).json().scriptAnalysis).toBe('analyze');
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { scriptAnalysis: null } })).json().scriptAnalysis).toBeNull();
+  });
+
+  it('persists deployment and hostOs, rejecting unknown values; null restores the default', async () => {
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { deployment: 'cloud' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { hostOs: 'beos' } })).statusCode).toBe(400);
+    const ok = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { deployment: 'managed', hostOs: 'linux' } });
+    expect(ok.json()).toMatchObject({ deployment: 'managed', hostOs: 'linux' });
+    const cleared = await app.inject({ method: 'PATCH', url: `/api/projects/${projectId}`, payload: { deployment: null, hostOs: null } });
+    expect(cleared.json()).toMatchObject({ deployment: null, hostOs: null });
+  });
+
   it('persists maxIndirections and hands it to the runner on the next analysis', async () => {
     const patched = await app.inject({
       method: 'PATCH',

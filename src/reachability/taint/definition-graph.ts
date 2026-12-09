@@ -25,6 +25,7 @@
  * cannot explain a step the engine took (an approximate edge, a variable with no
  * node), a `flow` edge keeps the chain unbroken rather than inventing a reason.
  */
+import { fromReportPath, toReportPath } from '../../util/report-paths.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
@@ -86,8 +87,8 @@ const VF_INHOUSE_DESCRIPTOR: TechniqueDescriptor = {
 /** One reached sink's chain of representative variables, with the finding it belongs to. */
 export interface DefinitionTraceInput {
   advisoryId: string;
-  /** The sink as the taint result names it (display path + line). */
-  sink: { file: string; line: number };
+  /** The sink as the taint result names it (display path + line), plus the reached argument's own location when the engine recorded one. */
+  sink: { file: string; line: number; arg?: { line: number; col: number; name?: string } };
   /** Representative variable indices, source first — what `taintToAllSinks` collected. */
   vars: number[];
 }
@@ -131,9 +132,7 @@ function collapse(s: string, max: number): string {
 }
 
 function rel(abs: string, projectPath: string): string {
-  const p = abs.replace(/\\/g, '/');
-  const root = projectPath.replace(/\\/g, '/').replace(/\/$/, '');
-  return p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p;
+  return toReportPath(abs, projectPath);
 }
 
 function spanOf(n: Node): FlowSpan | undefined {
@@ -421,14 +420,60 @@ function functionNode(p: NodePath): Node | null {
 }
 
 /**
+ * Whether `inner` sits in the part of the control construct `c` that is
+ * evaluated whenever `c` is, and before the rest of it: the test of an `if` /
+ * conditional / `while`, the left operand of `&&`/`||`/`??`, a `switch`
+ * discriminant, a `for` init or test, the iterated expression of `for..of`/
+ * `for..in`, the body or test of `do..while` (both run at least once). A
+ * definition there is NOT conditional on `c` — the Babel `?.` lowering
+ * `(y = o.p) === null || y === void 0 ? void 0 : y.f()` assigns `y` in the test
+ * and reads it in the alternate, straight-line in evaluation order.
+ */
+function unconditionalPart(c: NodePath, inner: NodePath): boolean {
+  const n = c.node as any;
+  const i = inner.node;
+  const within = (part: any): boolean =>
+    !!part && part.start != null && part.end != null && i.start != null && i.end != null && part.start <= i.start && i.end <= part.end;
+  switch (n.type) {
+    case 'IfStatement':
+    case 'ConditionalExpression':
+    case 'WhileStatement':
+      return within(n.test);
+    case 'LogicalExpression':
+      return within(n.left);
+    case 'SwitchStatement':
+      return within(n.discriminant);
+    case 'ForStatement':
+      return within(n.init) || within(n.test);
+    case 'ForInStatement':
+    case 'ForOfStatement':
+      return within(n.right);
+    case 'DoWhileStatement':
+      return within(n.body) || within(n.test);
+    default:
+      return false;
+  }
+}
+
+/** A declaration that binds nothing yet (`var x;`) — its value is `undefined` until an assignment. */
+function isBareDeclaration(d: DefSite): boolean {
+  return d.kind === 'binding' && !d.expr && d.stmt.isVariableDeclarator() && !d.pattern;
+}
+
+/**
  * Which definitions of a binding a READ may see.
  *
  * No CFG is built. Within the read's own function: the last definition that ends
  * before the read and is not inside a branch or loop body the read is outside of
- * is the straight-line one; definitions after it that ARE inside such a body are
- * merge candidates, as are definitions after the read inside a loop that also
- * contains it (loop-carried). Across functions (a closure, or a definition made
- * inside a callback) every definition is a candidate. More than one candidate is
+ * is the straight-line one (a definition in the always-evaluated HEAD of such a
+ * construct — an `if`/conditional test, the left of `||` — counts as outside it:
+ * see {@link unconditionalPart}); definitions after it that ARE inside such a
+ * body are merge candidates, as are definitions after the read inside a loop
+ * that also contains it (loop-carried). Across functions (a closure, or a
+ * definition made inside a callback) every definition is a candidate — except a
+ * bare hoisted declaration (`var x;` in the enclosing function, the regenerator
+ * and `?.` lowerings' shape) once a real definition dominates the read: it holds
+ * `undefined`, which that definition has overwritten. More than one candidate is
  * reported as `merged` — the conservative reading, never a guess at one.
  */
 function reachingDefs(set: DefSet, read: NodePath): { defs: DefSite[]; merged: boolean } {
@@ -446,7 +491,7 @@ function reachingDefs(set: DefSet, read: NodePath): { defs: DefSite[]; merged: b
     const dEnd = d.stmt.node.end ?? 0;
     const dStart = d.stmt.node.start ?? 0;
     if (dEnd <= rStart) {
-      const nested = controlAncestors(d.stmt, rFn).some((c) => !contains(c, read));
+      const nested = controlAncestors(d.stmt, rFn).some((c) => !contains(c, read) && !unconditionalPart(c, d.stmt));
       if (nested) branchy.push(d);
       else straight = d; // later wins
     } else if (dStart > rStart || contains(d.stmt, read)) {
@@ -457,10 +502,11 @@ function reachingDefs(set: DefSet, read: NodePath): { defs: DefSite[]; merged: b
   }
   const after = (d: DefSite) => !straight || (d.stmt.node.start ?? 0) > (straight.stmt.node.start ?? 0);
   const cands: DefSite[] = [];
+  const dominated = straight !== undefined && !isBareDeclaration(straight);
   if (straight) cands.push(straight);
   for (const d of branchy) if (after(d)) cands.push(d);
   for (const d of loopBack) cands.push(d);
-  for (const d of foreign) cands.push(d);
+  for (const d of foreign) if (!(dominated && isBareDeclaration(d))) cands.push(d);
   if (cands.length === 0 && set.defs[0]) cands.push(set.defs[0]);
   return { defs: cands, merged: cands.length > 1 };
 }
@@ -512,10 +558,19 @@ class DefinitionGraphBuilder {
     private readonly opts: Required<Pick<DefinitionLayerOptions, 'maxNodes' | 'maxEdges' | 'maxFiles'>> &
       DefinitionLayerOptions,
   ) {
+    // Every variable AND its representative: a chain's last index is the sink's
+    // own variable (engine.ts `reconstruct`), the rest are representatives.
     for (const v of graph.allVars) {
+      this.byIndex.set(v.index, v);
       const r = graph.rep(v);
       this.byIndex.set(r.index, r);
     }
+  }
+
+  /** The representative's index — what the engine's edge/claim keys use. */
+  repIndex(varIdx: number): number {
+    const v = this.byIndex.get(varIdx);
+    return v ? (this.graph.rep(v).index as number) : varIdx;
   }
 
   // ---- files ---------------------------------------------------------------
@@ -590,6 +645,11 @@ class DefinitionGraphBuilder {
       // never a value), else whatever is there.
       pick = cands.find((c) => c.isExpression()) ?? cands[0];
     }
+    // Jelly's variable for a `for (const c of dom)` statement is the ELEMENT it
+    // hands to `c` on each pass; the statement itself is not a value. Anchor at
+    // the iterated expression, so the step into `c` reads as the `element`
+    // operation on `dom` instead of a node whose text is the whole loop.
+    if (pick && (pick.isForOfStatement() || pick.isForInStatement())) pick = pick.get('right') as NodePath;
     return { ...base, file, ...(pick ? { path: pick } : {}), name: loc.name, type: loc.type };
   }
 
@@ -1166,7 +1226,7 @@ class DefinitionGraphBuilder {
 
   /** The engine's own reason for a trace step: Jelly's edge, a bridge, or the in-house engine. */
   pairProvenance(a: number, b: number): FlowProvenance[] {
-    const claims = this.graph.bridgeKind.get(`${a}->${b}`) ?? [];
+    const claims = this.graph.bridgeKind.get(`${this.repIndex(a)}->${this.repIndex(b)}`) ?? [];
     const provenance: FlowProvenance[] = [];
     const observed = claims.length === 0 || claims.some((c) => c.corroborated);
     if (observed) {
@@ -1342,15 +1402,21 @@ class DefinitionGraphBuilder {
       if (made.length) return { from: made.map((e) => this.edges.get(e)!.from), to: [toId], edges: made };
     }
     // A bridge the text could not be re-read for, else Jelly's own unexplained edge.
+    // When that edge lands in an expression reading a FIELD (`this.data.slice(…)`,
+    // the shape of a value stored by a constructor and read by a method, which
+    // Jelly carries through the object's property variable), name the field: the
+    // reader then knows to look for the write, instead of a bare "value flow".
     const bridge = provenance.find((p) => p.technique.startsWith('vf.marabou.') && p.technique !== VF_AST_TECHNIQUE);
+    const field = !bridge && b.path ? fieldReadIn(unwrap(b.path)) : undefined;
     const label = bridge
       ? `${bridge.technique.slice('vf.marabou.'.length).replace(/-/g, ' ')}${b.path && b.file ? `: ${collapse(text(b.file, unwrap(b.path).node), 40)}` : ''}`
       : this.opts.backend === 'inhouse'
         ? 'value flow (def-use)'
-        : `value flow (Jelly)${a.repr && !a.path ? ` via ${a.repr}` : ''}`;
+        : `value flow (Jelly)${a.repr && !a.path ? ` via ${a.repr}` : ''}${field ? ` into a read of ${field}` : ''}`;
     const t: TransformEdgeData = {
       op: bridge ? 'bridge' : 'flow',
       label,
+      ...(field ? { role: 'field' } : {}),
       opId: `op:pair:${a.varIdx}->${b.varIdx}`,
       ...(b.file && b.path ? { site: this.opSite(b.file, unwrap(b.path).node) } : {}),
     };
@@ -1359,6 +1425,16 @@ class DefinitionGraphBuilder {
       if (e) made.push(e);
     }
     return made.length ? { from: fromIds, to: [toId], edges: made } : undefined;
+  }
+
+  /** The node at a recorded argument location: the named identifier there, else the outermost expression. */
+  private argAt(file: ParsedFile, arg: { line: number; col: number; name?: string }): NodePath | undefined {
+    const cands = file.byStart.get(`${arg.line}:${arg.col}`) ?? [];
+    return (
+      (arg.name ? cands.find((c) => c.isIdentifier() && (c.node as any).name === arg.name) : undefined) ??
+      cands.find((c) => c.isExpression()) ??
+      cands[0]
+    );
   }
 
   /** Where a binding's flow LEAVES: its last definition in source order. */
@@ -1378,39 +1454,112 @@ class DefinitionGraphBuilder {
    * is the same datum, read at the call. A compound argument (`sink('a' + q)`) IS
    * this node, so its own operations arrive as its incoming edges.
    */
-  sinkArg(last: Anchor, sink: { file: string; line: number }, provenance: FlowProvenance[]): PairMatch | undefined {
-    const abs = path.isAbsolute(sink.file) ? sink.file : path.resolve(this.projectPath, sink.file);
+  sinkArg(last: Anchor, sink: DefinitionTraceInput['sink'], provenance: FlowProvenance[]): PairMatch | undefined {
+    const abs = fromReportPath(sink.file, this.projectPath);
     const file = this.parseFile(abs);
     if (!file) return undefined;
     const L = this.anchorNodes(last, true);
     if (L.ids.length === 0) return undefined;
-    // Calls on the sink line whose arguments mention the last hop.
-    const calls: NodePath[] = [];
+    // The constructs on the sink line that TAKE a value: a call's arguments, an
+    // assignment's right-hand side (`el.innerHTML = x`, a `write` pattern) and a
+    // JSX `dangerouslySetInnerHTML={{ __html: x }}` value — the built-in DOM-XSS
+    // sinks are not calls, and a trace into them must still end at the value.
+    interface Taker {
+      construct: NodePath;
+      arg: NodePath;
+      handed: (u: NodePath) => string;
+    }
+    const takers: Taker[] = [];
     for (const [key, paths] of file.byStart) {
       if (!key.startsWith(`${sink.line}:`)) continue;
-      for (const p of paths) if (p.isCallExpression() || p.isNewExpression() || p.isOptionalCallExpression()) calls.push(p);
-    }
-    const mentions = (arg: NodePath): boolean => {
-      if (L.set) {
-        return L.set.binding.referencePaths.some((r) => contains(arg, r)) || contains(arg, L.set.defs[0]!.target);
-      }
-      return !!last.path && (contains(arg, last.path) || contains(last.path, arg));
-    };
-    let pick: { call: NodePath; arg: NodePath; index: number } | undefined;
-    for (const call of calls) {
-      const args = call.get('arguments') as NodePath[];
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i]!;
-        if (mentions(a)) {
-          if (!pick || contains(pick.call, call)) pick = { call, arg: a, index: i };
+      for (const p of paths) {
+        if (p.isCallExpression() || p.isNewExpression() || p.isOptionalCallExpression()) {
+          (p.get('arguments') as NodePath[]).forEach((arg, i) =>
+            takers.push({ construct: p, arg, handed: (u) => `arg #${i} of ${labelFor(file, { op: 'call', expr: p, operands: [], literals: [] }, u)}` }),
+          );
+          // The RECEIVER of a method call takes a value too — `child.normalize()`,
+          // `list.set(i, v)` reached through `list`: the method runs on it. Pushed
+          // after the arguments, so an argument wins a tie.
+          const callee = p.get('callee') as NodePath;
+          if (callee.isMemberExpression() || callee.isOptionalMemberExpression()) {
+            const recv = callee.get('object') as NodePath;
+            takers.push({ construct: p, arg: recv, handed: () => `receiver of ${collapse(text(file, p.node), 40)}` });
+          }
+        } else if (p.isAssignmentExpression()) {
+          const left = p.node.left;
+          if (left.type === 'MemberExpression' || left.type === 'OptionalMemberExpression' || left.type === 'Identifier') {
+            takers.push({ construct: p, arg: p.get('right') as NodePath, handed: () => `assigned to ${collapse(text(file, left), 40)}` });
+          }
+        } else if (p.isJSXAttribute()) {
+          const name = p.node.name.type === 'JSXIdentifier' ? p.node.name.name : undefined;
+          const value = p.get('value') as NodePath;
+          if (name === 'dangerouslySetInnerHTML' && value.isJSXExpressionContainer()) {
+            const expr = value.get('expression') as NodePath;
+            if (expr.isObjectExpression()) {
+              for (const prop of expr.get('properties') as NodePath[]) {
+                if (prop.isObjectProperty() && prop.node.key.type === 'Identifier' && prop.node.key.name === '__html') {
+                  takers.push({ construct: p, arg: prop.get('value') as NodePath, handed: () => 'dangerouslySetInnerHTML __html' });
+                }
+              }
+            }
+          }
         }
+      }
+    }
+    // How an argument relates to the last hop — 0: it IS the hop; 1: the hop is
+    // read inside it; 2: it lies inside the hop (the hop is a call that takes
+    // it); -1: unrelated. The closest relation wins, and only among equals the
+    // innermost call: `redirect(resolveReturnTo(candidate))` with the chain
+    // ending at `resolveReturnTo(…)` must end at redirect's argument (0), not
+    // at `candidate` inside it (2) — the engine's path went THROUGH that call.
+    const rank = (arg: NodePath): number => {
+      const a = unwrap(arg);
+      if (L.set) {
+        const refs = L.set.binding.referencePaths;
+        if (a.isIdentifier() && refs.some((r) => r.node === a.node)) return 0;
+        return refs.some((r) => contains(arg, r)) || contains(arg, L.set.defs[0]!.target) ? 1 : -1;
+      }
+      if (!last.path) return -1;
+      if (unwrap(last.path).node === a.node) return 0;
+      if (contains(arg, last.path)) return 1;
+      if (contains(last.path, arg)) return 2;
+      return -1;
+    };
+    let pick: (Taker & { rank: number }) | undefined;
+    for (const t of takers) {
+      const r = rank(t.arg);
+      if (r < 0) continue;
+      if (!pick || r < pick.rank || (r === pick.rank && contains(pick.construct, t.construct))) pick = { ...t, rank: r };
+    }
+    // Nothing on the sink line relates to the hop: the engine anchored the sink
+    // on a variable Jelly UNIFIED with the argument's binding (cycle elimination
+    // — joi's `$_match(value)` and `$_createError(…, value)` share one
+    // representative, whose location is the other method's). The engine recorded
+    // the argument's own location: end the trace there, and say how it got there.
+    let unified = false;
+    if (!pick && sink.arg) {
+      const argPath = this.argAt(file, sink.arg);
+      if (argPath) {
+        const t = takers.find((k) => unwrap(k.arg).node === unwrap(argPath).node || contains(k.arg, argPath));
+        pick = { construct: t?.construct ?? argPath, arg: argPath, handed: t?.handed ?? (() => 'sink argument'), rank: 3 };
+        unified = true;
       }
     }
     if (!pick) return undefined;
     const u = unwrap(pick.arg);
     const argN = u.node;
-    const callText = collapse(text(file, pick.call.node), MAX_TEXT);
-    const handedTo = `arg #${pick.index} of ${labelFor(file, { op: 'call', expr: pick.call, operands: [], literals: [] }, u)}`;
+    // The hop IS the argument — `client.get(url, { params: { q: term } })` with the
+    // chain ending at that object literal, `redirect(f(x))` ending at `f(x)`: its
+    // node already exists, with its own operand edges. It BECOMES the sink
+    // argument; a second node for the same span, joined by a `flow` edge, would
+    // draw one value twice.
+    const own = `def:${file.idx}:${argN.start ?? -1}:${argN.end ?? -1}#e`;
+    if (L.ids.includes(own)) {
+      this.nodes.get(own)!.payload.kind = 'sink-arg';
+      return { from: [own], to: [own], edges: [] };
+    }
+    const callText = collapse(text(file, pick.construct.node), MAX_TEXT);
+    const handedTo = pick.handed(u);
     const id = `def:${file.idx}:${argN.start ?? -1}:${argN.end ?? -1}#sink`;
     this.addNode(
       id,
@@ -1424,9 +1573,23 @@ class DefinitionGraphBuilder {
       },
       provenance,
       true,
-      { file, node: pick.call.node },
+      { file, node: pick.construct.node },
     );
-    const site = this.opSite(file, pick.call.node);
+    const site = this.opSite(file, pick.construct.node);
+    if (unified) {
+      const made: string[] = [];
+      for (const f of this.exitVersions(L)) {
+        const e = this.addEdge(
+          f,
+          id,
+          { op: 'flow', label: 'same value, unified by Jelly', role: handedTo, opId: `op:${file.idx}:${pick.construct.node.start ?? -1}:sink`, site },
+          provenance,
+          true,
+        );
+        if (e) made.push(e);
+      }
+      return made.length ? { from: this.exitVersions(L), to: [id], edges: made } : undefined;
+    }
     if (u.isIdentifier()) {
       // The same datum, read at the call: a pass-through from its reaching definitions.
       const b = u.scope.getBinding(u.node.name);
@@ -1439,7 +1602,7 @@ class DefinitionGraphBuilder {
           const e = this.addEdge(
             d.nodeId,
             id,
-            { op: 'assign', label: 'pass-through', role: handedTo, opId: `op:${file.idx}:${pick.call.node.start ?? -1}:sink`, ...(merged ? { merged: true } : {}), site },
+            { op: 'assign', label: 'pass-through', role: handedTo, opId: `op:${file.idx}:${pick.construct.node.start ?? -1}:sink`, ...(merged ? { merged: true } : {}), site },
             provenance,
             true,
           );
@@ -1450,7 +1613,7 @@ class DefinitionGraphBuilder {
     } else if (!isLiteral(argN) && !isOpaqueLeaf(argN)) {
       // The argument is an expression: its operations are this node's incoming edges.
       this.connectOperands(file, u, id, this.astProvenance(), {}, 1, true);
-      const callNode = pick.call.node;
+      const callNode = pick.construct.node;
       const isMid = (x: string) => {
         const n = this.nodes.get(x);
         return !!n && (n.payload.kind === 'expression' || n.payload.kind === 'call-result') && this.within(x, file, callNode);
@@ -1464,7 +1627,7 @@ class DefinitionGraphBuilder {
     // Fallback: the last hop's exit straight into the sink argument.
     const made: string[] = [];
     for (const f of this.exitVersions(L)) {
-      const e = this.addEdge(f, id, { op: 'flow', label: `value flow (${handedTo})`, opId: `op:${file.idx}:${pick.call.node.start ?? -1}:sink`, site }, provenance, true);
+      const e = this.addEdge(f, id, { op: 'flow', label: `value flow (${handedTo})`, opId: `op:${file.idx}:${pick.construct.node.start ?? -1}:sink`, site }, provenance, true);
       if (e) made.push(e);
     }
     return made.length ? { from: this.exitVersions(L), to: [id], edges: made } : undefined;
@@ -1476,6 +1639,32 @@ class DefinitionGraphBuilder {
 // ---------------------------------------------------------------------------
 
 /** A live constraint variable's own `toString()`, compacted; nothing for a plain object. */
+/**
+ * The first field read inside an expression — `this.data` in `this.data.slice(0)`
+ * or `typeof n === 'undefined' ? this.data.slice(…) : …` — as `this.data` /
+ * `obj.data`; undefined when the expression reads no member of an identifier.
+ */
+function fieldReadIn(p: NodePath): string | undefined {
+  let found: string | undefined;
+  const visit = (n: any): void => {
+    if (found || !n || typeof n.type !== 'string') return;
+    if ((n.type === 'MemberExpression' || n.type === 'OptionalMemberExpression') && !n.computed && n.property?.type === 'Identifier') {
+      const base = n.object;
+      if (base?.type === 'ThisExpression') found = `this.${n.property.name}`;
+      else if (base?.type === 'Identifier') found = `${base.name}.${n.property.name}`;
+      if (found) return;
+    }
+    for (const k of Object.keys(n)) {
+      if (k === 'loc' || k === 'leadingComments' || k === 'trailingComments' || k === 'innerComments') continue;
+      const v = n[k];
+      if (Array.isArray(v)) v.forEach(visit);
+      else if (v && typeof v.type === 'string') visit(v);
+    }
+  };
+  visit(p.node);
+  return found;
+}
+
 function liveRepr(v: any): string | undefined {
   if (!v || typeof v.toString !== 'function' || v.constructor?.name === 'Object') return undefined;
   try {
@@ -1767,8 +1956,13 @@ export function buildDefinitionLayer(
   const b = new DefinitionGraphBuilder(graph, projectPath, techniques, { ...opts, maxNodes, maxEdges, maxFiles });
   const sinkByIndex = new Map((opts.sinkVars ?? []).map((s) => [s.index, s]));
   const sourceByIndex = new Map((opts.sourceVars ?? []).map((s) => [s.index, s]));
+  // Sink/source vars are recorded by REPRESENTATIVE index; a trace's own index may be a member's.
+  const sinkFor = (varIdx: number) => sinkByIndex.get(varIdx) ?? sinkByIndex.get(b.repIndex(varIdx));
+  const sourceFor = (varIdx: number) => sourceByIndex.get(varIdx) ?? sourceByIndex.get(b.repIndex(varIdx));
 
   const outTraces: DefinitionTrace[] = [];
+  /** Per trace (same index as `outTraces`): operation id → step number. */
+  const stepsByOp: Map<string, number>[] = [];
   const touched: DefSet[] = [];
   const traceNodeIds = new Set<string>();
 
@@ -1825,13 +2019,13 @@ export function buildDefinitionLayer(
         steps.push(s);
         for (const id of s.to) {
           const n = b.nodes.get(id);
-          const snk = sinkByIndex.get(last.a.varIdx);
+          const snk = sinkFor(last.a.varIdx);
           if (n && !n.roles.some((r) => r.kind === 'sink')) {
             n.roles.push({ kind: 'sink', origin: snk?.origin ?? 'spec-match', label: snk?.label ?? collapse(n.payload.site.text ?? 'sink', 40), ...(snk?.meta ? { meta: snk.meta } : {}) });
           }
         }
       } else if (prevExit) {
-        const snk = sinkByIndex.get(last.a.varIdx);
+        const snk = sinkFor(last.a.varIdx);
         for (const id of prevExit) {
           const n = b.nodes.get(id);
           if (n && !n.roles.some((r) => r.kind === 'sink')) n.roles.push({ kind: 'sink', origin: snk?.origin ?? 'spec-match', label: snk?.label ?? 'sink' });
@@ -1844,28 +2038,23 @@ export function buildDefinitionLayer(
       for (const id of only.ids) nodeIds.push(id);
     }
 
-    // Sequence numbers: one per operation along the trace, in order.
+    // Step numbers: one per operation along the trace, in order. They are THIS
+    // trace's (`DefinitionTrace.steps`, materialised over the final edge set
+    // below), never written onto the edges: an edge is shared by every trace
+    // through it, and two advisories over one sink would renumber each other.
     let seq = 0;
     const seqByOp = new Map<string, number>();
     for (const st of steps) {
       for (const eid of st.edges) {
         const e = b.edges.get(eid);
         if (!e?.transform) continue;
-        let s = seqByOp.get(e.transform.opId);
-        if (s === undefined) {
-          s = ++seq;
-          seqByOp.set(e.transform.opId, s);
-        }
-        e.transform.seq = s;
+        if (!seqByOp.has(e.transform.opId)) seqByOp.set(e.transform.opId, ++seq);
         e.onPath = true;
         edgeIds.push(eid);
         nodeIds.push(e.from, e.to);
       }
     }
-    // Sibling operands of an on-path operation share its number (not the path).
-    for (const e of b.edges.values()) {
-      if (e.transform && !e.transform.seq && seqByOp.has(e.transform.opId)) e.transform.seq = seqByOp.get(e.transform.opId)!;
-    }
+    stepsByOp.push(seqByOp);
     const uniqNodes = [...new Set(nodeIds)];
     for (const id of uniqNodes) {
       traceNodeIds.add(id);
@@ -1875,7 +2064,7 @@ export function buildDefinitionLayer(
     // Source role on the entry.
     const first = kept[0];
     if (first) {
-      const src = sourceByIndex.get(first.a.varIdx);
+      const src = sourceFor(first.a.varIdx);
       const entry = steps[0]?.from ?? uniqNodes.slice(0, 1);
       for (const id of entry) {
         const n = b.nodes.get(id);
@@ -1899,6 +2088,19 @@ export function buildDefinitionLayer(
   // but a dangling edge would corrupt the layout).
   const ids = new Set(nodes.map((n) => n.id));
   const kept = edges.filter((e) => ids.has(e.from) && ids.has(e.to));
+  // Each trace numbers its own edges — and the sibling operands of its
+  // operations (history sharing an `opId`, drawn with the step but not on the
+  // path) — over the final edge set, so history built after the trace is covered.
+  // An edge no operation of the trace produced gets no number in that trace.
+  outTraces.forEach((t, i) => {
+    const byOp = stepsByOp[i]!;
+    const steps: Record<string, number> = {};
+    for (const e of kept) {
+      const n = e.transform ? byOp.get(e.transform.opId) : undefined;
+      if (n !== undefined) steps[e.id] = n;
+    }
+    t.steps = steps;
+  });
   const unlocated = nodes.filter((n) => n.payload.kind === 'unlocated').length;
   const budget: FlowBudget = {
     nodeCap: maxNodes,

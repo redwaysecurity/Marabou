@@ -1,4 +1,6 @@
-import { and, count, desc, eq, inArray, max, min, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, max, min, sql, type SQL } from 'drizzle-orm';
+import { analysisContextRows, type AnalysisContextRow } from './script-contexts.js';
+import type { FindingExposure } from '../reachability/analysis/next-exposure.js';
 import type {
   EnrichedFlowGraph,
   InventoryReport,
@@ -29,6 +31,7 @@ import {
   type SinkMark,
   type SinkStatus,
 } from './sink-triage.js';
+import { buildWorkspaceTrend, type WorkspaceTrendPoint } from './workspace-trend.js';
 
 export type VexStatus = 'under_investigation' | 'affected' | 'not_affected' | 'fixed';
 
@@ -55,6 +58,21 @@ export interface Project {
    * default; **0 = unbounded**. Lower bounds less memory and less recall.
    */
   maxIndirections: number | null;
+  /**
+   * Cap on a package's analysis scope (prod path + dependents, in packages).
+   * null = the built-in default; **0 = no cap**. A capped package is reduced.
+   */
+  maxScopePackages: number | null;
+  /** package.json scripts analysed as app runtime (`runtime_scripts`); empty for a normal app. */
+  runtimeScripts: string[];
+  /** Declared deployment kind; null = self-hosted (the conservative default). */
+  deployment: 'self-hosted' | 'managed' | null;
+  /** `analyze` = run a Jelly pass per npm script that loads a vulnerable package; null = contexts only. */
+  scriptAnalysis: 'analyze' | null;
+  /** The stored taint tier (localStorage / sessionStorage, review level). Default true. */
+  storageSources: boolean;
+  /** Declared production host OS; null = not declared. */
+  hostOs: 'windows' | 'linux' | 'macos' | null;
   createdAt: string;
 }
 
@@ -172,6 +190,10 @@ export interface VulnerabilityRow {
   taintStatus: 'reaches' | 'no-path' | 'unknown' | null;
   /** Confirmed-exploitable: verdict `reachable` AND taint `reaches`. */
   confirmed: boolean;
+  /** Review level: reached only from stored data (localStorage / sessionStorage) — never confirmed. */
+  review: boolean;
+  /** How many further sinks of this finding only stored data reaches (additive, review level). 0 for most. */
+  reviewSinks: number;
   /** Package-level/informational detection (import/read/component presence, no
    *  taint-traceable call sink) — reachability-classified but never taint-confirmed. */
   informational: boolean;
@@ -182,6 +204,14 @@ export interface VulnerabilityRow {
   /** For an `unknown` verdict, the machine-readable cause (for grouping/filtering);
    *  null for any other verdict. The full next-step prose is on the finding detail. */
   unknownCause: UnknownCause | null;
+  /**
+   * The npm scripts in which this advisory is NOT proven unreachable
+   * (`script:build:css`, …): the build/dev exposure the app-runtime verdict
+   * deliberately does not cover. Empty when none.
+   */
+  scriptExposure: string[];
+  /** Framework exposure outcome (`exposed` | `not-exposed` | `unknown`); null when the spec declares none. */
+  exposure: 'exposed' | 'not-exposed' | 'unknown' | null;
 }
 
 /**
@@ -202,8 +232,41 @@ export interface FindingFlowGraph {
      * traces, and each trace names its advisory and sink, so the finding's own
      * steps are selected here rather than re-derived on the client.
      */
-    definition?: { nodeIds: string[]; edgeIds: string[] };
+    definition?: {
+      nodeIds: string[];
+      edgeIds: string[];
+      /**
+       * Edge id → step number along this finding's trace (`DefinitionTrace.steps`).
+       * A finding with several sinks has several traces; a shared edge keeps the
+       * first trace's number. Absent for a graph persisted before numbering
+       * moved onto traces (its edges then carry the builder's old in-place `seq`).
+       */
+      steps?: Record<string, number>;
+    };
   };
+}
+
+/** `GET /api/analyses/:id/contexts`. */
+export interface AnalysisContexts {
+  analysisId: string;
+  projectId: string;
+  package: string;
+  contexts: AnalysisContextRow[];
+}
+
+/** One npm-script context's verdict for a finding (`reachability/scripts/contexts.ts#FindingContext`). */
+export interface FindingContextRow {
+  context: string;
+  command: string;
+  kind: 'node-script' | 'bin' | 'opaque';
+  verdict: 'reachable' | 'not-reachable' | 'unknown';
+  reason: string;
+  unknownReason?: UnknownReason;
+  provedBy?: string;
+  phase?: 'A' | 'B';
+  notAnalysed?: string;
+  evidencePath?: { file: string; line?: number; name?: string }[];
+  taint?: { status: string; sourceKinds?: string[]; trust?: string[] };
 }
 
 export interface FindingDetail {
@@ -244,6 +307,12 @@ export interface FindingDetail {
   /** Structured cause + next action for an `unknown` verdict ({ cause, nextStep }),
    *  null for any other verdict. Snapshotted from the analysis. */
   unknownReason: UnknownReason | null;
+  /** The static proof behind a `not-reachable` — the same field the CLI report carries. Null otherwise. */
+  provedBy: 'static-load' | 'api-absence' | 'binding-absence' | null;
+  /** npm-script contexts (item 4): the advisory's verdict per script, additive to the app-runtime verdict. */
+  contexts: FindingContextRow[] | null;
+  /** Framework exposure (Next.js): outcome, per-feature evidence, host conditions, reason. */
+  exposure: FindingExposure | null;
   callGraph: unknown;
   jellyStats: unknown;
   /**
@@ -310,6 +379,17 @@ export interface Repo {
    * unbounded. See `Project.maxIndirections`.
    */
   setMaxIndirections(projectId: string, maxIndirections: number | null): Promise<void>;
+  /** Per-project scope cap; null = default, **0 = no cap**. See `Project.maxScopePackages`. */
+  setMaxScopePackages(projectId: string, maxScopePackages: number | null): Promise<void>;
+  /** package.json scripts whose entries are app-runtime entries. See `Project.runtimeScripts`. */
+  setRuntimeScripts(projectId: string, runtimeScripts: string[]): Promise<void>;
+  /** Deployment kind and host OS for the exposure checks; null clears to the default. */
+  setDeployment(projectId: string, deployment: 'self-hosted' | 'managed' | null): Promise<void>;
+  setHostOs(projectId: string, hostOs: 'windows' | 'linux' | 'macos' | null): Promise<void>;
+  /** Opt in/out of script analysis (phase B). */
+  setScriptAnalysis(projectId: string, mode: 'analyze' | null): Promise<void>;
+  /** Turn the stored taint tier on/off for the project's analyses. */
+  setStorageSources(projectId: string, on: boolean): Promise<void>;
   /** Persist an inventory snapshot as a new scan session; returns its id. */
   saveScan(projectId: string, inventory: InventoryReport, codeVersion?: CodeVersion): Promise<string>;
   getLatestScan(projectId: string): Promise<InventoryReport | undefined>;
@@ -323,6 +403,9 @@ export interface Repo {
    * display is the kind of thing that gets done twice and inconsistently.
    */
   scanTrend(projectId: string): Promise<ScanTrendPoint[]>;
+  /** The whole workspace's vulnerability history — every project's latest scan
+   *  summed at each scan event, oldest first (`workspace-trend.ts`). */
+  workspaceTrend(): Promise<WorkspaceTrendPoint[]>;
   /** One scan session: metadata + its inventory snapshot. */
   getScan(scanId: string): Promise<{ meta: ScanMeta; inventory: InventoryReport } | undefined>;
   /** Diff two scans of a project (added / removed / changed vulnerabilities). */
@@ -358,6 +441,8 @@ export interface Repo {
     logPath?: string,
   ): Promise<string>;
   /** Enough to serve an analysis's debug log: its stored name and its owner. */
+  /** The npm-script contexts an analysis saw, with per-context verdict counts over ITS findings. */
+  getAnalysisContexts(analysisId: string): Promise<AnalysisContexts | undefined>;
   getAnalysisLogRef(
     analysisId: string,
   ): Promise<
@@ -428,7 +513,20 @@ const EMPTY_COUNTS = (): Record<VexStatus, number> => ({
 export function isConfirmedFinding(verdict: string, taint: unknown): boolean {
   return (
     (verdict === 'reachable' || verdict === 'used-in-app') &&
-    (taint as { status?: string } | null)?.status === 'reaches'
+    (taint as { status?: string } | null)?.status === 'reaches' &&
+    (taint as { trust?: string } | null)?.trust !== 'stored'
+  );
+}
+
+/**
+ * REVIEW level: reached only from stored data (`taint.trust === 'stored'`).
+ * Shown and filterable, never confirmed. Same rule as `confirmed.ts#isStoredReview`.
+ */
+export function isStoredReviewFinding(verdict: string, taint: unknown): boolean {
+  return (
+    (verdict === 'reachable' || verdict === 'used-in-app') &&
+    (taint as { status?: string } | null)?.status === 'reaches' &&
+    (taint as { trust?: string } | null)?.trust === 'stored'
   );
 }
 
@@ -497,6 +595,56 @@ export function buildScanDiff(
 }
 
 /** Map a scans row to the API-facing ScanMeta (drops the inventory blob). */
+interface TrendFindingRow {
+  scanId: string | null;
+  package: string;
+  advisoryId: string;
+  verdict: string;
+  taintStatus: string | null;
+  taintTrust?: string | null;
+}
+
+/**
+ * Join each scan with the counts of its findings: latest finding per (package,
+ * advisory) WITHIN the scan — the rule `listVulnerabilities` and `diffScans`
+ * both apply, so a chart's totals equal the table's for the same scan. Rows
+ * must arrive newest-first. Shared by the per-project and the workspace trend.
+ */
+function countTrendPoints(metas: ScanMeta[], findingRows: TrendFindingRow[]): ScanTrendPoint[] {
+  const latestByScan = new Map<string, Map<string, TrendFindingRow>>();
+  for (const f of findingRows) {
+    if (!f.scanId) continue;
+    let perScan = latestByScan.get(f.scanId);
+    if (!perScan) latestByScan.set(f.scanId, (perScan = new Map()));
+    const key = `${f.package} ${f.advisoryId}`;
+    if (!perScan.has(key)) perScan.set(key, f);
+  }
+  return metas.map((meta) => {
+    const perScan = latestByScan.get(meta.id);
+    let confirmedCount = 0;
+    let reachableCount = 0;
+    let unknownCount = 0;
+    let notReachableCount = 0;
+    for (const f of perScan?.values() ?? []) {
+      if (isConfirmedFinding(f.verdict, { status: f.taintStatus, trust: f.taintTrust })) confirmedCount++;
+      if (f.verdict === 'reachable' || f.verdict === 'used-in-app') reachableCount++;
+      else if (f.verdict === 'unknown') unknownCount++;
+      else if (f.verdict === 'not-reachable') notReachableCount++;
+    }
+    return {
+      ...meta,
+      // `undefined` and an empty map are different states, and only the first
+      // means "never analysed". A scan can legitimately analyse and find
+      // nothing, which IS a zero worth plotting.
+      analyzed: perScan !== undefined,
+      confirmedCount,
+      reachableCount,
+      unknownCount,
+      notReachableCount,
+    };
+  });
+}
+
 function toScanMeta(r: {
   id: string;
   createdAt: Date;
@@ -569,6 +717,30 @@ export class DrizzleRepo implements Repo {
       .where(eq(projects.id, projectId));
   }
 
+  async setMaxScopePackages(projectId: string, maxScopePackages: number | null): Promise<void> {
+    await this.db.update(projects).set({ maxScopePackages }).where(eq(projects.id, projectId));
+  }
+
+  async setDeployment(projectId: string, deployment: 'self-hosted' | 'managed' | null): Promise<void> {
+    await this.db.update(projects).set({ deployment }).where(eq(projects.id, projectId));
+  }
+
+  async setScriptAnalysis(projectId: string, mode: 'analyze' | null): Promise<void> {
+    await this.db.update(projects).set({ scriptAnalysis: mode }).where(eq(projects.id, projectId));
+  }
+
+  async setStorageSources(projectId: string, on: boolean): Promise<void> {
+    await this.db.update(projects).set({ storageSources: on }).where(eq(projects.id, projectId));
+  }
+
+  async setHostOs(projectId: string, hostOs: 'windows' | 'linux' | 'macos' | null): Promise<void> {
+    await this.db.update(projects).set({ hostOs }).where(eq(projects.id, projectId));
+  }
+
+  async setRuntimeScripts(projectId: string, runtimeScripts: string[]): Promise<void> {
+    await this.db.update(projects).set({ runtimeScripts }).where(eq(projects.id, projectId));
+  }
+
   async setAppPackages(projectId: string, appPackages: string[]): Promise<void> {
     await this.db.update(projects).set({ appPackages }).where(eq(projects.id, projectId));
   }
@@ -600,6 +772,7 @@ export class DrizzleRepo implements Repo {
         advisoryId: findings.advisoryId,
         verdict: findings.verdict,
         taintStatus: sql<string | null>`${findings.taint}->>'status'`,
+        taintTrust: sql<string | null>`${findings.taint}->>'trust'`,
         createdAt: findings.createdAt,
       })
       .from(findings)
@@ -634,7 +807,7 @@ export class DrizzleRepo implements Repo {
         );
       // Partition each finding into exactly one tier: exploitable (confirmed) sits
       // above the raw verdict, so it is checked first; the rest fall to their verdict.
-      if (isConfirmedFinding(f.verdict, { status: f.taintStatus })) vc.exploitable++;
+      if (isConfirmedFinding(f.verdict, { status: f.taintStatus, trust: f.taintTrust })) vc.exploitable++;
       else if (f.verdict === 'reachable' || f.verdict === 'used-in-app') vc.reachable++;
       else if (f.verdict === 'unknown') vc.unknown++;
       else if (f.verdict === 'not-reachable') vc.notReachable++;
@@ -712,64 +885,58 @@ export class DrizzleRepo implements Repo {
       .where(eq(scans.projectId, projectId))
       .orderBy(scans.createdAt); // oldest first — plot order, decided once
     if (scanRows.length === 0) return [];
+    const findingRows = await this.trendFindingRows(eq(findings.projectId, projectId));
+    return countTrendPoints(scanRows.map(toScanMeta), findingRows);
+  }
 
-    // Project ONLY what the counts need, and reduce `taint` to its status string
-    // (`->>'status'`) rather than pulling the whole JSONB — it carries sources,
-    // sinks, paths and reason, and this read spans every finding of every scan in
-    // the project's history. Same reduction `listVulnerabilities` makes, for the
-    // same reason. Filtered on `project_id` (indexed) and a non-null `scan_id`:
-    // a finding whose scan was deleted is undateable and belongs to no point.
-    const findingRows = await this.db
+  async workspaceTrend(): Promise<WorkspaceTrendPoint[]> {
+    // Every scan of every project, with the project's name for the readout; the
+    // fold into one series happens in `buildWorkspaceTrend`.
+    const scanRows = await this.db
+      .select({ scan: scans, projectName: projects.name })
+      .from(scans)
+      .innerJoin(projects, eq(scans.projectId, projects.id))
+      .orderBy(scans.createdAt);
+    if (scanRows.length === 0) return [];
+    const findingRows = await this.trendFindingRows();
+    const points = countTrendPoints(
+      scanRows.map((r) => toScanMeta(r.scan)),
+      findingRows,
+    );
+    const byScan = new Map(scanRows.map((r) => [r.scan.id, r]));
+    return buildWorkspaceTrend(
+      points.map((p) => {
+        const r = byScan.get(p.id)!;
+        return { ...p, projectId: r.scan.projectId, projectName: r.projectName };
+      }),
+    );
+  }
+
+  /**
+   * The finding rows a trend needs — for one project, or for the workspace when
+   * no filter is given.
+   *
+   * Project ONLY what the counts need, and reduce `taint` to its status string
+   * (`->>'status'`) rather than pulling the whole JSONB — it carries sources,
+   * sinks, paths and reason, and this read spans every finding of every scan.
+   * Same reduction `listVulnerabilities` makes, for the same reason. A finding
+   * whose scan was deleted is undateable and belongs to no point. Newest first,
+   * so the first row seen per key within a scan is the one that counts.
+   */
+  private async trendFindingRows(filter?: SQL): Promise<TrendFindingRow[]> {
+    const dated = sql`${findings.scanId} is not null`;
+    return this.db
       .select({
         scanId: findings.scanId,
         package: findings.package,
         advisoryId: findings.advisoryId,
         verdict: findings.verdict,
         taintStatus: sql<string | null>`${findings.taint}->>'status'`,
-        createdAt: findings.createdAt,
+        taintTrust: sql<string | null>`${findings.taint}->>'trust'`,
       })
       .from(findings)
-      .where(and(eq(findings.projectId, projectId), sql`${findings.scanId} is not null`))
+      .where(filter ? and(filter, dated) : dated)
       .orderBy(desc(findings.createdAt));
-
-    // Latest finding per (package, advisory) WITHIN each scan — the rule
-    // `listVulnerabilities` and `diffScans` both apply, so the chart's totals
-    // equal the table's for the same scan. Rows arrive newest-first, so the
-    // first one seen for a key is the one that counts.
-    const latestByScan = new Map<string, Map<string, (typeof findingRows)[number]>>();
-    for (const f of findingRows) {
-      if (!f.scanId) continue;
-      let perScan = latestByScan.get(f.scanId);
-      if (!perScan) latestByScan.set(f.scanId, (perScan = new Map()));
-      const key = `${f.package} ${f.advisoryId}`;
-      if (!perScan.has(key)) perScan.set(key, f);
-    }
-
-    return scanRows.map((row) => {
-      const meta = toScanMeta(row);
-      const perScan = latestByScan.get(meta.id);
-      let confirmedCount = 0;
-      let reachableCount = 0;
-      let unknownCount = 0;
-      let notReachableCount = 0;
-      for (const f of perScan?.values() ?? []) {
-        if (isConfirmedFinding(f.verdict, { status: f.taintStatus })) confirmedCount++;
-        if (f.verdict === 'reachable' || f.verdict === 'used-in-app') reachableCount++;
-        else if (f.verdict === 'unknown') unknownCount++;
-        else if (f.verdict === 'not-reachable') notReachableCount++;
-      }
-      return {
-        ...meta,
-        // `undefined` and an empty map are different states, and only the first
-        // means "never analysed". A scan can legitimately analyse and find
-        // nothing, which IS a zero worth plotting.
-        analyzed: perScan !== undefined,
-        confirmedCount,
-        reachableCount,
-        unknownCount,
-        notReachableCount,
-      };
-    });
   }
 
   async getScan(
@@ -895,6 +1062,22 @@ export class DrizzleRepo implements Repo {
     return row!.id;
   }
 
+  async getAnalysisContexts(analysisId: string): Promise<AnalysisContexts | undefined> {
+    // Projected: `contexts` only, never the call/flow graphs on the same row.
+    const [a] = await this.db
+      .select({ analysisId: analyses.id, projectId: analyses.projectId, package: analyses.package, contexts: analyses.contexts })
+      .from(analyses)
+      .where(eq(analyses.id, analysisId));
+    if (!a) return undefined;
+    const rows = await this.db.select({ contexts: findings.contexts }).from(findings).where(eq(findings.analysisId, analysisId));
+    return {
+      analysisId: a.analysisId,
+      projectId: a.projectId,
+      package: a.package,
+      contexts: analysisContextRows(a.contexts, rows.map((r) => r.contexts as FindingContextRow[] | null)),
+    };
+  }
+
   async getAnalysisLogRef(
     analysisId: string,
   ): Promise<
@@ -930,6 +1113,7 @@ export class DrizzleRepo implements Repo {
           scopeMode: report.scopeMode,
           analysisReduced: report.analysisReduced,
           jellyStats: report.jelly,
+          contexts: (report as { contexts?: unknown }).contexts ?? null,
           callGraph: (report as { callGraph?: unknown }).callGraph ?? null,
           flowGraph: (report as { flowGraph?: unknown }).flowGraph ?? null,
           taint: (report as { taint?: unknown }).taint ?? null,
@@ -958,9 +1142,12 @@ export class DrizzleRepo implements Repo {
           evidenceNodeIds: (f as { evidenceNodeIds?: unknown }).evidenceNodeIds ?? null,
           taint: (f as { taint?: unknown }).taint ?? null,
           unknownReason: (f as { unknownReason?: unknown }).unknownReason ?? null,
+          provedBy: (f as { provedBy?: string }).provedBy ?? null,
           informational: (f as { informational?: boolean }).informational ?? false,
           requiresFeature: (f as { requiresFeature?: string }).requiresFeature ?? null,
           notApplicable: (f as { notApplicable?: boolean }).notApplicable ?? false,
+          contexts: (f as { contexts?: unknown }).contexts ?? null,
+          exposure: (f as { exposure?: unknown }).exposure ?? null,
         });
         // Ensure a stable triage row exists (default status) for this vuln.
         await tx
@@ -1006,10 +1193,15 @@ export class DrizzleRepo implements Repo {
         versionRange: findings.versionRange,
         vulnerableSymbol: findings.vulnerableSymbol,
         taintStatus: sql<string | null>`${findings.taint}->>'status'`,
+        taintTrust: sql<string | null>`${findings.taint}->>'trust'`,
+        reviewSinkCount: sql<number>`coalesce(jsonb_array_length(case when jsonb_typeof(${findings.taint}->'reviewSinks') = 'array' then ${findings.taint}->'reviewSinks' end), 0)`,
         unknownCause: sql<string | null>`${findings.unknownReason}->>'cause'`,
         informational: findings.informational,
         requiresFeature: findings.requiresFeature,
         notApplicable: findings.notApplicable,
+        exposureOutcome: sql<string | null>`${findings.exposure}->>'outcome'`,
+        // The npm-script contexts that do NOT prove the package unreachable, by name.
+        scriptExposure: sql<string[] | null>`jsonb_path_query_array(${findings.contexts}, '$[*] ? (@.verdict != "not-reachable").context')`,
         createdAt: findings.createdAt,
       })
       .from(findings)
@@ -1060,11 +1252,15 @@ export class DrizzleRepo implements Repo {
         firstSeenAt: s?.first ?? analyzedAt,
         lastSeenAt: s?.last ?? analyzedAt,
         taintStatus: (f.taintStatus as 'reaches' | 'no-path' | 'unknown' | null) ?? null,
-        confirmed: isConfirmedFinding(f.verdict, { status: f.taintStatus }),
+        confirmed: isConfirmedFinding(f.verdict, { status: f.taintStatus, trust: f.taintTrust }),
+        review: isStoredReviewFinding(f.verdict, { status: f.taintStatus, trust: f.taintTrust }),
+        reviewSinks: Number(f.reviewSinkCount ?? 0),
         informational: f.informational,
         requiresFeature: f.requiresFeature ?? null,
         notApplicable: f.notApplicable ?? false,
         unknownCause: (f.unknownCause as UnknownCause | null) ?? null,
+        scriptExposure: f.scriptExposure ?? [],
+        exposure: (f.exposureOutcome as VulnerabilityRow['exposure']) ?? null,
       });
     }
     // Most recently analyzed first.
@@ -1120,6 +1316,9 @@ export class DrizzleRepo implements Repo {
       requiresFeature: f.requiresFeature ?? null,
       notApplicable: f.notApplicable ?? false,
       unknownReason: (f.unknownReason as UnknownReason | null) ?? null,
+      provedBy: (f.provedBy as FindingDetail['provedBy']) ?? null,
+      contexts: (f.contexts as FindingContextRow[] | null) ?? null,
+      exposure: (f.exposure as FindingDetail['exposure']) ?? null,
       callGraph: a?.callGraph ?? null,
       jellyStats: a?.jellyStats ?? null,
       taintMeta: a?.taint ?? null,
@@ -1157,21 +1356,27 @@ export class DrizzleRepo implements Repo {
     const graph = (a?.flowGraph as FindingFlowGraph['graph']) ?? null;
     // The definition layer's traces are keyed by (advisory, sink); this finding's
     // own sinks are in its persisted taint result, so the join is exact.
-    let definition: { nodeIds: string[]; edgeIds: string[] } | undefined;
+    let definition: NonNullable<FindingFlowGraph['highlight']['definition']> | undefined;
     const traces = graph?.definition?.traces;
     if (traces && traces.length > 0) {
       const taint = f.taint as { sinks?: { file: string; line: number }[]; path?: unknown } | null;
       const sinkKeys = new Set((taint?.sinks ?? []).map((s) => `${s.file}:${s.line}`));
       const nodeIds = new Set<string>();
       const edgeIds = new Set<string>();
+      const steps: Record<string, number> = {};
+      let numbered = false;
       for (const t of traces) {
         if (t.advisoryId !== f.advisoryId) continue;
         // A finding written before sinks were recorded matches by advisory alone.
         if (sinkKeys.size > 0 && !sinkKeys.has(`${t.sink.file}:${t.sink.line}`)) continue;
         for (const n of t.nodeIds) nodeIds.add(n);
         for (const e of t.edgeIds) edgeIds.add(e);
+        if (t.steps) {
+          numbered = true;
+          for (const [e, n] of Object.entries(t.steps)) if (!(e in steps)) steps[e] = n;
+        }
       }
-      if (nodeIds.size > 0) definition = { nodeIds: [...nodeIds], edgeIds: [...edgeIds] };
+      if (nodeIds.size > 0) definition = { nodeIds: [...nodeIds], edgeIds: [...edgeIds], ...(numbered ? { steps } : {}) };
     }
     return {
       graph,
@@ -1378,10 +1583,15 @@ export class DrizzleRepo implements Repo {
   }
 
   async getGlobalSpecs(): Promise<VulnerableFunctionSpec[]> {
+    // Ordered, not physical row order: the spec order reaches Jelly's pattern
+    // list, and the evidence path a finding shows followed it (the first reachable
+    // match in pattern order), so an upsert that moved a row changed the web's
+    // evidence with no code change. Deterministic order on both surfaces.
     const rows = await this.db
       .select({ spec: globalSpecs.spec })
       .from(globalSpecs)
-      .where(eq(globalSpecs.enabled, true));
+      .where(eq(globalSpecs.enabled, true))
+      .orderBy(globalSpecs.package, globalSpecs.advisoryId);
     return rows.map((r) => r.spec as VulnerableFunctionSpec);
   }
 
@@ -1444,6 +1654,13 @@ function toProject(row: typeof projects.$inferSelect): Project {
     approxModuleTimeoutSec: row.approxModuleTimeoutSec ?? null,
     // `?? null` and NOT `|| null`: 0 means UNBOUNDED and must survive the read.
     maxIndirections: row.maxIndirections ?? null,
+    // `?? null` again: 0 means NO CAP and must survive the read.
+    maxScopePackages: row.maxScopePackages ?? null,
+    runtimeScripts: row.runtimeScripts ?? [],
+    deployment: (row.deployment as Project['deployment']) ?? null,
+    hostOs: (row.hostOs as Project['hostOs']) ?? null,
+    scriptAnalysis: row.scriptAnalysis === 'analyze' ? 'analyze' : null,
+    storageSources: row.storageSources !== false,
     createdAt: row.createdAt.toISOString(),
   };
 }

@@ -26,6 +26,7 @@ import type {
   LocationJSON,
 } from './types.js';
 import type { JellyVulnerability } from '../spec/to-jelly.js';
+import { jellyBasedir, rebaseCallGraph } from './basedir.js';
 
 /** Grace between Jelly's `--timeout` (graceful) and Marabou's hard SIGKILL, so
  *  Jelly gets a chance to stop cleanly before we kill the process group. */
@@ -34,6 +35,8 @@ const APPROX_KILL_GRACE_MS = 15_000;
 export interface RunJellyOptions {
   /** Project root; used as Jelly's basedir so emitted paths are stable. */
   projectPath: string;
+  /** Jelly's basedir when it differs from the project: the workspace root of a member (`jellyBasedir`). Set by the runners. */
+  basedir?: string;
   /** Entry files (absolute or project-relative) to root the analysis at. */
   entryFiles: string[];
   /** Vulnerability file content (from specsToJellyVulnFile). */
@@ -119,7 +122,7 @@ interface JellyPaths {
 export function buildJellyArgs(opts: RunJellyOptions, prefixArgs: string[], p: JellyPaths): string[] {
   const args = [
     ...prefixArgs,
-    '-b', opts.projectPath,
+    '-b', opts.basedir ?? opts.projectPath,
     '-j', p.cgPath,
     '-v', p.vulnPath,
     '--matches-file', p.matchesPath,
@@ -352,7 +355,11 @@ async function runJellyAttempt(
  * proceed instead of failing the whole package. When both attempts fail, the
  * RETRY's failure is surfaced, with the approx attempt's cause appended as context.
  */
-export async function runJelly(opts: RunJellyOptions): Promise<JellyRunResult> {
+export async function runJelly(optsIn: RunJellyOptions): Promise<JellyRunResult> {
+  // A workspace member is rooted at the workspace root, or Jelly skips the hoisted
+  // dependencies and the sibling members as "outside basedir".
+  const basedir = optsIn.basedir ?? (await jellyBasedir(optsIn.projectPath));
+  const opts: RunJellyOptions = basedir === optsIn.projectPath ? optsIn : { ...optsIn, basedir };
   const inv = locateJelly(opts.jellyBin);
   logger.debug(`Using Jelly via ${inv.source}`);
 
@@ -453,7 +460,7 @@ export async function runJelly(opts: RunJellyOptions): Promise<JellyRunResult> {
   const dynamicLoadSites = parseDynamicLoadSites(run.log);
   const truncated = run.timedOut || TIMEOUT_LOG_RE.test(run.log);
   return {
-    callGraph,
+    callGraph: rebaseCallGraph(callGraph, basedir, opts.projectPath),
     matches,
     reachable,
     log: run.log,

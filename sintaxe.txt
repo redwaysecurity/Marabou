@@ -13,14 +13,14 @@ React Native (Hermes), analisados a partir do código-fonte.
  COMO INVOCAR
 ------------------------------------------------------------------------------
 
-  # Em produção (após `npm run build`):
+  # Direto do código-fonte, sem build (desenvolvimento — recomendado):
+  npx tsx src/cli.ts <comando> [opções]
+
+  # CLI empacotada (após `npm run build`; `scripts/marabou.sh up` compila dist/ a cada arranque):
   node dist/cli.js <comando> [opções]
 
   # Se instalado globalmente (npm link / npm i -g):
   marabou <comando> [opções]
-
-  # Direto do código-fonte, sem build (desenvolvimento):
-  npx tsx src/cli.ts <comando> [opções]
 
   Nos exemplos abaixo usamos `marabou` por brevidade.
 
@@ -219,8 +219,28 @@ OPÇÕES
                              closure do app desce neles, então o código é analisado
                              e suas sources/sinks ficam visíveis ao taint. Aceita nome
                              exato (@acme/ui) ou wildcard de escopo (@acme/*).
+  --scripts <modo>           contexts (padrão) | analyze. "analyze" roda um passe do
+                             Jelly por script npm que carrega um pacote vulnerável
+                             (fontes: argv, env, leitura de arquivos, stdin).
+  --script-approx-timeout <s> Orçamento do approx por passe de script (padrão 30).
+  --fail-on-script-exposure  Sai com código 5 quando entrada do script alcança uma
+                             chamada vulnerável num script npm.
+  --deployment <tipo>        self-hosted (padrão, leitura conservadora) | managed. Só
+                             "managed" marca como não-exposto um advisory que afeta
+                             apenas self-hosting; nunca é inferido do código.
+  --host-os <so>             windows | linux | macos — SO do host de produção.
+  --runtime-scripts <nome...> Scripts do package.json que rodam EM PRODUÇÃO (um
+                             servidor próprio, `npm run serve`): o arquivo de
+                             entrada deles entra como entry point do app. Todo
+                             outro script vira um "contexto npm-script" ao lado
+                             do veredito (nunca dentro dele).
   --timeout <segundos>       Timeout da análise do Jelly.
-  --max-indirections <n>     Limita o ponto-fixo de points-to do Jelly (menos memória).
+  --max-indirections <n>     Limita o ponto-fixo de points-to do Jelly (menos memória). Padrão 3,
+                             o mesmo limite que a web aplica; 0 = sem limite.
+  --max-scope-packages <n>   Limita o escopo de análise de cada pacote (o seu caminho de
+                             dependências de produção mais os pacotes que dependem dele).
+                             Padrão 6, o mesmo que a web; 0 = sem limite. Um pacote limitado
+                             é uma análise REDUZIDA: "sem caminho" lê-se unknown.
 
   APROXIMAÇÃO / TAINT (ligados por padrão)
   --no-approx                Desliga a interpretação aproximada do Jelly. Approx
@@ -249,6 +269,10 @@ OPÇÕES
   --no-taint                 Desliga o passe de fluxo de dados (taint). Taint roda por
                              padrão e é o que CONFIRMA exploitabilidade; sem ele, nada
                              é confirmado.
+  --no-storage-sources       NÃO trata leituras de localStorage / sessionStorage (getItem)
+                             como fonte. Por omissão contam como nível "stored, lower
+                             trust — review": só para sinks que nenhuma fonte direta
+                             alcança; nunca confirmado, sem exit 3.
   --no-network-sources       NÃO trata respostas de rede (fetch().json(), axios
                              .data) como sources de taint. Ligadas por padrão (igual
                              à UI web): os CVEs que consomem dado baixado (parsers,
@@ -290,12 +314,15 @@ OPÇÕES
                              vereditos e confirmed IDÊNTICOS. Escopos profundos forçam o
                              backend jelly e exigem node_modules.
                              Só ADICIONA "reaches", então nunca gera um falso "seguro".
-  --taint-strategy <como>    ONDE o passe de taint roda: "shared" (default — um único
-                             passe depois de todos os pacotes, sobre a UNIÃO dos
-                             escopos), "per-package" (um passe limitado dentro do fork
-                             de cada pacote) ou "fused" (o Jelly roda IN-PROCESS e um
-                             único ponto-fixo alimenta call graph, matches E fluxo de
-                             valores).
+  --taint-strategy <como>    ONDE o passe de taint roda: "per-package" (default — um
+                             passe limitado dentro do fork de cada pacote, o mesmo
+                             arranjo da web, por isso CLI e web concordam por
+                             construção) ou "shared" (experimental — um único passe
+                             depois de todos os pacotes, sobre a UNIÃO dos escopos;
+                             mais rápido, mas com duas lacunas conhecidas: uma fonte
+                             que o artefacto da união não ancora lê "unknown" em vez
+                             de "no-path", e sinks internos a dependências podem
+                             faltar). "fused" foi retirado.
                              MEDIDO em 5 apps reais (com approx ligado): nenhuma
                              estratégia encontrou uma finding exploitable que outra
                              tenha perdido. "fused" é mais rápido em closures pequenas

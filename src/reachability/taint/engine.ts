@@ -1,6 +1,8 @@
+import { toReportPath } from '../../util/report-paths.js';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parse as babelParse } from '@babel/parser';
+import traverseModule from '@babel/traverse';
 import { logger } from '../../util/logger.js';
 import type {
   AutoSinkAliasHit,
@@ -39,9 +41,12 @@ const PASS_THROUGH_METHODS = new Set([
   'trim', 'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase', 'normalize',
   'replace', 'replaceAll', 'slice', 'substring', 'substr', 'concat', 'padStart',
   'padEnd', 'repeat', 'at', 'toString', 'valueOf', 'charAt', 'split', 'join',
+  'match', 'matchAll',
   // Array → derived array/element (elements come from the tainted receiver).
   'filter', 'map', 'flat', 'flatMap', 'reverse', 'sort', 'fill', 'copyWithin',
   'find', 'findLast', 'entries', 'keys', 'values',
+  // File / Blob → a view of the same bytes (`file.stream()`, `blob.slice()` above).
+  'stream',
 ]);
 
 /** Unwrap `(expr)` — Jelly's parser keeps ParenthesizedExpression nodes. */
@@ -89,6 +94,8 @@ export interface BridgeClaim {
    * exactly while making the difference visible to the flow graph.
    */
   corroborated: boolean;
+  /** The detail a technique carries for its hop (the storage key and both sites). */
+  note?: string;
 }
 
 export interface FlowGraph {
@@ -222,8 +229,7 @@ function pathNode(v: any, projectPath: string, technique?: BridgeTechnique): Tai
 }
 
 function displayPath(abs: string, projectPath: string): string {
-  const rel = path.relative(projectPath, abs);
-  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : abs;
+  return toReportPath(abs, projectPath);
 }
 
 /** Build the forward flow graph and apply native string-method bridging. */
@@ -381,6 +387,7 @@ function addBridgeEdge(
   from: any,
   to: any,
   technique: BridgeTechnique,
+  note?: string,
 ): void {
   const sr = graph.rep(from);
   const dr = graph.rep(to);
@@ -391,8 +398,9 @@ function addBridgeEdge(
   if (!corroborated) bucket.add(dr);
   const key = `${sr.index}->${dr.index}`;
   const claims = graph.bridgeKind.get(key);
-  if (claims) claims.push({ technique, corroborated });
-  else graph.bridgeKind.set(key, [{ technique, corroborated }]);
+  const claim = { technique, corroborated, ...(note ? { note } : {}) };
+  if (claims) claims.push(claim);
+  else graph.bridgeKind.set(key, [claim]);
 }
 
 /** Apply React useState setter bridges: setX(arg) makes state var x tainted. */
@@ -434,7 +442,17 @@ function resolveEndpoint(graph: FlowGraph, ep: EndpointRef): any | undefined {
   for (const v of bucket) {
     const l = graph.locCache.get(v);
     if (!l) continue;
-    const d = Math.abs(l.col - ep.col);
+    // A NAMED endpoint is an identifier: the variable standing for it, when Jelly
+    // made one, is found by name above or starts at exactly this column (the
+    // expression it heads — `text.trim()`). Nothing else on the line stands for
+    // it. "Nearest column" is for NAMELESS endpoints (a call result, an object
+    // literal); applied to an identifier Jelly never modelled it picks whatever
+    // expression is closest — `_.template(text)` with no var for `text` bridged
+    // its own callee `_.template`, 11 columns away, into its result.
+    if (ep.name && l.col !== ep.col) continue;
+    // Column distance first; at a tie, the var whose node is the endpoint's own
+    // kind — `q.split('.')`, its callee `q.split` and `q` all start at one column.
+    const d = Math.abs(l.col - ep.col) + (ep.nodeType && l.type && l.type !== ep.nodeType ? 0.5 : 0);
     if (d < bestD) {
       bestD = d;
       best = v;
@@ -454,7 +472,7 @@ export function applyBridgeRequests(graph: FlowGraph, requests: BridgeRequest[])
     if (!to) continue;
     for (const f of req.from) {
       const fv = resolveEndpoint(graph, f);
-      if (fv) addBridgeEdge(graph, fv, to, req.kind);
+      if (fv) addBridgeEdge(graph, fv, to, req.kind, req.note);
     }
   }
 }
@@ -579,7 +597,8 @@ export function resolveSourceVars(
     const v =
       h.anchor === 'call'
         ? findCallExprAt(graph, h.file, h.line, h.col)
-        : findVarAt(graph, h.file, h.line, h.name, h.col) ??
+        : (!h.name && h.nodeType ? resolveEndpoint(graph, { file: h.file, line: h.line, col: h.col, nodeType: h.nodeType }) : undefined) ??
+          findVarAt(graph, h.file, h.line, h.name, h.col) ??
           (h.name ? findVarByName(graph, h.file, h.name, h.line) : undefined);
     add(
       v,
@@ -623,8 +642,15 @@ export interface SinkSite {
   line: number;
   /** Callee label, e.g. "contentClient.get()". */
   label: string;
-  /** Representative argument (or fallback call-result) vars. */
+  /** The anchored argument (or fallback call-result) vars — each the sink's OWN variable, not its representative. */
   vars: any[];
+  /**
+   * The argument's own source location per anchored variable (1-based column).
+   * When Jelly unified that argument's binding with a variable elsewhere, the
+   * reached variable's location is the OTHER one; the flow graph ends the trace
+   * here instead, and says so.
+   */
+  args?: { var: any; line: number; col: number; name?: string }[];
   /**
    * How this sink was anchored.
    *
@@ -738,7 +764,8 @@ const REPARSE_PLUGINS = [
   'jsx', 'typescript', 'classProperties', 'classPrivateProperties', 'classPrivateMethods',
   'decorators-legacy', 'objectRestSpread', 'exportDefaultFrom', 'dynamicImport',
 ] as const;
-function findCallNodeInSource(file: string, line: number, col: number): any | undefined {
+/** The file's Babel AST (one parse per file, shared by every re-parse consumer); null when unparseable. */
+function parseSourceCached(file: string): any | null {
   let ast = REPARSE_CACHE.get(file);
   if (ast === undefined) {
     try {
@@ -749,6 +776,78 @@ function findCallNodeInSource(file: string, line: number, col: number): any | un
     }
     REPARSE_CACHE.set(file, ast);
   }
+  return ast;
+}
+
+// @babel/traverse's CJS default is wrapped by Node's ESM interop; unwrap it.
+const babelTraverse = ((traverseModule as unknown as { default?: unknown }).default ??
+  traverseModule) as unknown as (ast: unknown, visitors: unknown) => void;
+
+/**
+ * Per file: every identifier READ, keyed `line:col` (1-based column), mapped to
+ * the location of the binding that GOVERNS it by Babel's scope rules. Built once
+ * per sink file.
+ */
+const BINDING_CACHE = new Map<string, Map<string, { line: number; col: number }> | null>();
+
+/**
+ * The binding a name read at (`line`, `col`) resolves to — scope-accurate, where
+ * {@link findVarByName}'s "last same-named binding before the line" is a
+ * heuristic. The two differ exactly when a same-named binding of ANOTHER function
+ * sits between the governing one and the read (joi's `base.js` binds `value`
+ * in a dozen methods): the heuristic then anchors the sink on a parameter the
+ * value never flows through. Used first; the heuristic stays as the fallback
+ * for a binding Jelly gave no variable (so no reach is ever lost to this).
+ */
+function governingBindingAt(file: string, line: number, col: number, name: string): { line: number; col: number } | undefined {
+  let idx = BINDING_CACHE.get(file);
+  if (idx === undefined) {
+    const ast = parseSourceCached(file);
+    if (!ast) idx = null;
+    else {
+      const map = new Map<string, { line: number; col: number }>();
+      try {
+        babelTraverse(ast, {
+          Identifier(p: any) {
+            const l = p.node.loc;
+            if (!l) return;
+            const b = p.scope.getBinding(p.node.name);
+            const bl = b?.identifier?.loc;
+            if (!bl) return;
+            map.set(`${l.start.line}:${l.start.column + 1}`, { line: bl.start.line, col: bl.start.column + 1 });
+          },
+        });
+        idx = map;
+      } catch {
+        idx = null;
+      }
+    }
+    BINDING_CACHE.set(file, idx);
+  }
+  const hit = idx?.get(`${line}:${col}`);
+  return hit && name ? hit : undefined;
+}
+
+/** The variable declared exactly at a binding's location (same file, line, name and column). */
+function varAtBinding(graph: FlowGraph, file: string, at: { line: number; col: number }, name: string): any | undefined {
+  const bucket = graph.byBaseLine.get(`${path.basename(file)}:${at.line}`);
+  if (!bucket) return undefined;
+  return bucket.find((v) => {
+    const l = graph.locCache.get(v);
+    return !!l && l.name === name && l.col === at.col && sameSourceFile(l.file, file);
+  });
+}
+
+/** A name read at a node: its governing binding's variable, when Jelly has one. */
+function varByScope(graph: FlowGraph, file: string, id: { name: string; loc?: any }): any | undefined {
+  const start = id.loc?.start;
+  if (!start) return undefined;
+  const at = governingBindingAt(file, start.line, start.column + 1, id.name);
+  return at ? varAtBinding(graph, file, at, id.name) : undefined;
+}
+
+function findCallNodeInSource(file: string, line: number, col: number): any | undefined {
+  const ast = parseSourceCached(file);
   if (!ast) return undefined;
   // Collect every CallExpression on the match line; pick the one whose start
   // column best matches the match (Babel columns are 0-based; Jelly match cols
@@ -758,7 +857,7 @@ function findCallNodeInSource(file: string, line: number, col: number): any | un
   const spanning: any[] = [];
   const visit = (n: any): void => {
     if (!n || typeof n.type !== 'string') return;
-    if ((n.type === 'CallExpression' || n.type === 'OptionalCallExpression') && n.loc) {
+    if ((n.type === 'CallExpression' || n.type === 'OptionalCallExpression' || n.type === 'NewExpression') && n.loc) {
       if (n.loc.start.line === line) onLine.push(n);
       if (n.loc.start.line <= line && n.loc.end.line >= line) spanning.push(n);
     }
@@ -781,6 +880,41 @@ function findCallNodeInSource(file: string, line: number, col: number): any | un
   // narrowest spanning
   spanning.sort((a, b) => (a.end - a.start) - (b.end - b.start));
   return spanning[0];
+}
+
+/**
+ * The calls chained ON a call's result that start at the same position and pass
+ * the spec's shape filter (`a([]).process(x).css` → `[a([]).process(x)]`), from
+ * the file's cached re-parse (the graph's node carries no parent link).
+ */
+function chainedCallsAtSameStart(file: string, callNode: any, filter: SinkShapeFilter): any[] {
+  const start = callNode?.loc?.start;
+  // A fail-open filter names no method, so no chained call is "named by the spec".
+  if (!start || filter.wildcard) return [];
+  const ast = parseSourceCached(file);
+  if (!ast) return [];
+  const out: any[] = [];
+  const visit = (n: any): void => {
+    if (!n || typeof n.type !== 'string') return;
+    if (
+      (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') &&
+      n.loc?.start.line === start.line &&
+      n.loc.start.column === start.column &&
+      (n.callee?.type === 'MemberExpression' || n.callee?.type === 'OptionalMemberExpression') &&
+      !(n.loc.end.line === callNode.loc.end.line && n.loc.end.column === callNode.loc.end.column) &&
+      n.loc.end.line >= callNode.loc.end.line &&
+      sinkShapeAllowed(n, filter)
+    )
+      out.push(n);
+    for (const k of Object.keys(n)) {
+      if (k === 'loc' || k === 'leadingComments' || k === 'trailingComments') continue;
+      const v = n[k];
+      if (Array.isArray(v)) for (const c of v) visit(c);
+      else if (v && typeof v.type === 'string') visit(v);
+    }
+  };
+  visit(ast.program ?? ast);
+  return out;
 }
 
 export function resolveSinkSites(
@@ -839,8 +973,8 @@ export function resolveSinkSites(
       callNode = findCallNodeInSource(m.file, m.line, m.col);
       if (DBG) logger.warn(`sinks:     no call var — re-parse ${callNode ? 'recovered the call' : 'found no call'}`);
     }
-    if (callNode?.type !== 'CallExpression' && callNode?.type !== 'OptionalCallExpression') {
-      if (DBG) logger.warn(`sinks:     dropped — node is ${callNode?.type}, not a CallExpression`);
+    if (callNode?.type !== 'CallExpression' && callNode?.type !== 'OptionalCallExpression' && callNode?.type !== 'NewExpression') {
+      if (DBG) logger.warn(`sinks:     dropped — node is ${callNode?.type}, not a call or constructor call`);
       continue;
     }
     // H1: curried-invoke sink (`_.template(v)(data)`) — the matched call is the INNER
@@ -859,14 +993,23 @@ export function resolveSinkSites(
     }
 
     const vars: any[] = [];
+    const args: NonNullable<SinkSite['args']> = [];
     const seenVar = new Set<number>();
-    const add = (v: any) => {
-      if (!v) return;
+    // The sink's OWN variable goes in (one per representative): `firstReached`
+    // returns it, so the path ends where the sink reads the value.
+    const add = (v: any): boolean => {
+      if (!v) return false;
       const r = graph.rep(v);
-      if (!seenVar.has(r.index)) {
-        seenVar.add(r.index);
-        vars.push(r);
-      }
+      if (seenVar.has(r.index)) return false;
+      seenVar.add(r.index);
+      vars.push(v);
+      return true;
+    };
+    // `add`, remembering which argument the variable stands for.
+    const addAt = (v: any, argNode: any): void => {
+      if (!add(v)) return;
+      const l = argNode?.loc?.start;
+      if (l) args.push({ var: v, line: l.line, col: l.column + 1, ...(argNode.type === 'Identifier' ? { name: argNode.name } : {}) });
     };
     // Resolve one argument to its tainted value-flow var(s). A string built by `+`
     // concatenation (`baseUrl + '/users/' + id`) has no var of its own — Jelly gives
@@ -874,16 +1017,38 @@ export function resolveSinkSites(
     // any tainted one; likewise a template literal's interpolated expressions. This
     // catches the ubiquitous URL-building sink (`api.get('/s?q=' + userInput)`), which
     // otherwise fell through to the call-result fallback and was never reached.
-    const addArg = (arg: any): void => {
+    const addArg = (argIn: any): void => {
+      // Jelly's parser keeps parentheses as nodes: `sink((<svg/>))`, `sink((a + b))`.
+      const arg = unwrapParens(argIn);
       if (!arg) return;
       if (arg.type === 'Identifier') {
-        add(graph.byNode.get(arg) ?? findVarByName(graph, m.file, arg.name, arg.loc?.start?.line));
+        addAt(graph.byNode.get(arg) ?? varByScope(graph, m.file, arg) ?? findVarByName(graph, m.file, arg.name, arg.loc?.start?.line), arg);
       } else if (arg.type === 'BinaryExpression' && arg.operator === '+') {
         addArg(arg.left);
         addArg(arg.right);
       } else if (arg.type === 'TemplateLiteral') {
         for (const e of arg.expressions) addArg(e);
-        add(graph.byNode.get(arg));
+        addAt(graph.byNode.get(arg), arg);
+      } else if (arg.type === 'JSXElement' || arg.type === 'JSXFragment') {
+        // `new ImageResponse(<svg><text>{label}</text></svg>)` — the argument is an
+        // element TREE; what the user controls is an expression inside it (a child,
+        // or an attribute value). The element itself has no taint of its own, so
+        // anchor on every embedded expression, at any depth.
+        const visit = (n: any): void => {
+          if (!n || typeof n !== 'object') return;
+          if (n.type === 'JSXExpressionContainer') {
+            if (n.expression && n.expression.type !== 'JSXEmptyExpression') addArg(n.expression);
+            return;
+          }
+          if (n.type === 'JSXSpreadAttribute' || n.type === 'JSXSpreadChild') return addArg(n.argument ?? n.expression);
+          for (const k of ['openingElement', 'attributes', 'children', 'value']) {
+            const c = n[k];
+            if (Array.isArray(c)) c.forEach(visit);
+            else visit(c);
+          }
+        };
+        visit(arg);
+        addAt(graph.byNode.get(arg), arg);
       } else if (arg.type === 'SpreadElement') {
         // `sink(...xs)` — Jelly does not model a spread in a call's arguments
         // (`operations.ts` warns "SpreadElement in arguments" and hands the
@@ -906,22 +1071,50 @@ export function resolveSinkSites(
         // read off a request binding, a `{...rest}` destructure, or a
         // `JSON.parse(body)` result reaching a sink argument.
         const precise = graph.byNode.get(arg);
-        if (precise) add(precise);
+        if (precise) addAt(precise, arg);
         let root: any = arg;
-        while (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression'))
+        while (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression')) {
           root = root.object;
+          // Every object ALONG the chain, not only its two ends: in
+          // `sink(req.body.address)` the source is `req.body` — neither the full
+          // read (no edge into it) nor the root `req` (never tainted as a whole).
+          if (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression')) {
+            const mid = graph.byNode.get(root);
+            if (mid) addAt(mid, root);
+          }
+        }
         if (root?.type === 'Identifier')
-          add(graph.byNode.get(root) ?? findVarByName(graph, m.file, root.name, root.loc?.start?.line));
+          addAt(graph.byNode.get(root) ?? varByScope(graph, m.file, root) ?? findVarByName(graph, m.file, root.name, root.loc?.start?.line), root);
       } else {
-        add(graph.byNode.get(arg));
+        addAt(graph.byNode.get(arg), arg);
       }
     };
     if (Array.isArray(callNode.arguments)) {
       for (const arg of callNode.arguments) addArg(arg);
     }
+    // A method CHAINED on the matched call at the same start position —
+    // `postcss([]).process(css)`: the inner `postcss([])` and the outer
+    // `.process(…)` both start at the match column, and the column tie landed on
+    // the inner call, whose argument is the plugin list. When the spec names the
+    // chained method, its arguments are the sink's too (the H1 unwrap's mirror:
+    // that one steps OUT to the inner call, this steps IN to the outer).
+    for (const outer of chainedCallsAtSameStart(m.file, callNode, filter)) {
+      for (const arg of outer.arguments) addArg(arg);
+    }
     // Fallback: no resolvable args → anchor on the call-result var itself (only
     // available on the Jelly-var path; the re-parse path has no call var).
     if (vars.length === 0 && callVar) add(callVar);
+    // AFTER the call-result fallback, so a receiver never stands in for missing arguments
+    // (the fallback is how a bare handler parameter passed straight to the sink is found).
+    // The RECEIVER of a matched method call on a local value: `candidate.isInSubnet(NET)`
+    // where `candidate` was built from user input is the vulnerable method running on an
+    // attacker-shaped object, whatever its argument is. The site is a Jelly match, so
+    // the receiver is an instance of the package; a namespace or module binding is never
+    // tainted, so this only ever adds a candidate for a VALUE.
+    if (callNode.type !== 'NewExpression' && (callNode.callee?.type === 'MemberExpression' || callNode.callee?.type === 'OptionalMemberExpression')) {
+      const recv = callNode.callee.object;
+      if (recv?.type === 'Identifier') addArg(recv);
+    }
     // Piped-into sink (`req.pipe(tar.x({cwd}))`): the tainted stream reaches the
     // CALL, not its options argument, so add the call-result var as a candidate
     // (the request-stream source is anchored on the same var). Over-approximation-
@@ -940,6 +1133,7 @@ export function resolveSinkSites(
       line: cl?.line ?? m.line,
       label: calleeLabel(callNode),
       vars,
+      ...(args.length ? { args } : {}),
       origin: 'spec-match',
     });
   }
@@ -1038,9 +1232,20 @@ export function resolveReturnedSinkSites(
       if (rs.factory !== h.factory) continue;
       const argRef = h.args.find((x) => x.index === (rs.arg ?? 0));
       if (!argRef) continue;
-      const v =
-        findVarAt(graph, h.file, argRef.line, argRef.name) ??
-        (argRef.name ? findVarByName(graph, h.file, argRef.name, argRef.line) : undefined);
+      // An identifier argument by name, else the exact value at the position; a
+      // member-chain argument (`validate(req.body)`) has no var of its own, so it
+      // anchors on the chain's ROOT binding — the same coarse, over-approximation-
+      // safe rule the spec-match resolver applies to member arguments.
+      const v = argRef.name
+        ? (varByScope(graph, h.file, { name: argRef.name, loc: { start: { line: argRef.line, column: argRef.col - 1 } } }) ??
+          findVarAt(graph, h.file, argRef.line, argRef.name) ??
+          findVarByName(graph, h.file, argRef.name, argRef.line))
+        : argRef.root
+          ? // a member chain starts at its root identifier, so the argument's position IS the root's
+            (varByScope(graph, h.file, { name: argRef.root, loc: { start: { line: argRef.line, column: argRef.col - 1 } } }) ??
+            findVarByName(graph, h.file, argRef.root, argRef.line) ??
+            findVarAt(graph, h.file, argRef.line, undefined, argRef.col))
+          : findVarAt(graph, h.file, argRef.line, undefined, argRef.col);
       if (!v) continue;
       const rep = graph.rep(v);
       if (seen.has(rep.index)) continue; // one sink per distinct tainted var
@@ -1064,13 +1269,34 @@ export function resolveDomXssSites(graph: FlowGraph, hits: DomXssHit[]): SinkSit
   const seen = new Set<number>();
   for (const h of hits) {
     const v =
+      // A NAMELESS argument written as a call (`el.innerHTML = store.getItem('k')`,
+      // `= render(x)`): the value is the call's RESULT, resolved the way a bridge
+      // endpoint is — by position and node type, never "some variable on the line".
+      (!h.arg.name && (h.arg.nodeType === 'CallExpression' || h.arg.nodeType === 'AwaitExpression' || h.arg.nodeType === 'MemberExpression')
+        ? resolveEndpoint(graph, { file: h.file, line: h.arg.line, col: h.arg.col, nodeType: h.arg.nodeType })
+        : undefined) ??
       findVarAt(graph, h.file, h.arg.line, h.arg.name) ??
+      (h.arg.name ? varByScope(graph, h.file, { name: h.arg.name, loc: { start: { line: h.arg.line, column: h.arg.col - 1 } } }) : undefined) ??
       (h.arg.name ? findVarByName(graph, h.file, h.arg.name, h.arg.line) : undefined);
-    if (!v) continue;
-    const rep = graph.rep(v);
+    // A member read (`el.innerHTML = data.html`): a field of a tainted object is
+    // tainted, and Jelly gives the read no edge from an object it has no tokens
+    // for — so the object the field is read off is a sink variable too.
+    const root = h.arg.rootName
+      ? (varByScope(graph, h.file, { name: h.arg.rootName, loc: { start: { line: h.arg.line, column: h.arg.col - 1 } } }) ?? findVarByName(graph, h.file, h.arg.rootName, h.arg.line))
+      : undefined;
+    if (!v && !root) continue;
+    const own = v ?? root;
+    const rep = graph.rep(own);
     if (seen.has(rep.index)) continue;
     seen.add(rep.index);
-    sites.push({ file: h.file, line: h.line, label: h.label, vars: [rep], origin: 'builtin' });
+    sites.push({
+      file: h.file,
+      line: h.line,
+      label: h.label,
+      vars: v && root && graph.rep(root).index !== rep.index ? [v, root] : [own],
+      args: [{ var: own, line: h.arg.line, col: h.arg.col, ...(h.arg.name ? { name: h.arg.name } : {}) }],
+      origin: 'builtin',
+    });
   }
   return sites;
 }
@@ -1094,6 +1320,11 @@ export function taintToAllSinks(
    * taint result itself is unchanged either way.
    */
   collectChains?: number[][],
+  /**
+   * Parallel to `collectChains`: the reached sink argument's own source location
+   * (from `SinkSite.args`), or undefined when the site recorded none.
+   */
+  collectSinkArgs?: ({ line: number; col: number; name?: string } | undefined)[],
 ): SinkPath[] {
   if (sources.length === 0 || sinkSites.length === 0) return [];
 
@@ -1108,6 +1339,10 @@ export function taintToAllSinks(
     // collected out of band so `SinkPath` stays the display shape it has always
     // been (and stays JSONB-compatible for the persisted taint result).
     collectChains?.push(vars);
+    if (collectSinkArgs) {
+      const a = site.args?.find((x) => x.var === reached || graph.rep(x.var) === graph.rep(reached));
+      collectSinkArgs.push(a ? { line: a.line, col: a.col, ...(a.name ? { name: a.name } : {}) } : undefined);
+    }
     return {
       file: displayPath(site.file, projectPath),
       line: site.line,
@@ -1231,11 +1466,16 @@ function bfsParents(graph: FlowGraph, seeds: any[]): Map<number, any | null> {
   return parent;
 }
 
-/** The first of a sink's candidate vars that the BFS reached, if any. */
+/**
+ * The first of a sink's candidate vars that the BFS reached, if any — the
+ * sink's OWN variable, not its representative. Jelly's cycle elimination
+ * unifies variables that always hold the same values (`$_match(value)` and the
+ * `$_createError(…, value)` it calls, in joi) under one representative whose
+ * location is one member's; the path must end where the sink reads the value.
+ */
 function firstReached(graph: FlowGraph, site: SinkSite, parent: Map<number, any | null>): any | undefined {
   for (const v of site.vars) {
-    const r = graph.rep(v);
-    if (parent.has(r.index)) return r;
+    if (parent.has(graph.rep(v).index)) return v;
   }
   return undefined;
 }
@@ -1269,13 +1509,18 @@ function reconstruct(
   end: any,
   projectPath: string,
 ): { path: TaintPathNode[]; vars: number[] } {
-  const chain: any[] = [];
-  let n: any = end;
+  // `end` is the sink's own variable (see `firstReached`); the parents are
+  // representatives, so the walk up starts from its representative.
+  const chain: any[] = [end];
+  let n: any = parent.get(graph.rep(end).index) ?? null;
   while (n) {
     chain.unshift(n);
     n = parent.get(n.index) ?? null;
   }
-  const vars = chain.map((v) => graph.rep(v).index as number);
+  // Representatives, except the last: the sink's own variable, so the flow
+  // graph anchors the final hop where the sink reads it (its representative
+  // may sit in another function entirely).
+  const vars = chain.map((v, i) => (i === chain.length - 1 ? v.index : graph.rep(v).index) as number);
   const path = chain.map((v, i) => {
     const prev = chain[i - 1];
     const claims = prev
@@ -1286,7 +1531,7 @@ function reconstruct(
     // bridge) already had describes real flow, not a modelled hop — labelling it
     // would overstate how much of the path is asserted rather than observed.
     const added = claims?.find((c) => !c.corroborated);
-    return pathNode(v, projectPath, added?.technique);
+    return { ...pathNode(v, projectPath, added?.technique), ...(added?.note ? { note: added.note } : {}) };
   });
   return { path, vars };
 }
@@ -1453,8 +1698,11 @@ export function findCallExprAt(
   let bestCol = Infinity;
   for (const v of candidates) {
     const l = graph.locCache.get(v)!;
-    if (l.type !== 'CallExpression') continue;
-    const d = Math.abs(l.col - col);
+    // A constructor call is a call: `new Address6(input)` is what a `call <pkg>.Address6`
+    // pattern matches, and its argument is the sink. A plain call wins a column tie
+    // (`new X().method(a)`: both start at `new`), which keeps every existing anchor.
+    if (l.type !== 'CallExpression' && l.type !== 'NewExpression') continue;
+    const d = Math.abs(l.col - col) + (l.type === 'NewExpression' ? 0.5 : 0);
     if (d < bestCol) {
       bestCol = d;
       best = v;

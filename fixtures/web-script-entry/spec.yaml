@@ -1,0 +1,13 @@
+# Hermetic fixture specs: a build-time postcss call and a config-named plugin.
+- advisoryId: GHSA-fixt-postcss-0001
+  package: postcss
+  versionRange: "<9"
+  vulnerableSymbol: "postcss() — fixture"
+  apiPattern:
+    - "call <postcss>"
+- advisoryId: GHSA-fixt-nested-0001
+  package: postcss-nested
+  versionRange: "<9"
+  vulnerableSymbol: "postcss-nested — fixture"
+  apiPattern:
+    - "call <postcss-nested>"

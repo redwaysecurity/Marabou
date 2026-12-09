@@ -1,3 +1,5 @@
+import { EXPOSURE_FEATURES, HOST_CONDITIONS } from '../analysis/next-exposure.js';
+import { validateWhen, type ExposureWhen } from '../analysis/exposure-version-facts.js';
 import { z } from 'zod';
 
 /**
@@ -16,9 +18,48 @@ import { z } from 'zod';
  *   - "call <pkg>.a.b"              nested member call
  *   `<glob>` is a package name glob (the import access path).
  */
+/** `a/{b,c}` → `a/b`, `a/c` (every group, cartesian). */
+function expandModuleBraces(glob: string): string[] {
+  const m = /\{([^{}]*)\}/.exec(glob);
+  if (!m) return [glob];
+  return m[1]!.split(',').flatMap((alt) => expandModuleBraces(glob.slice(0, m.index) + alt + glob.slice(m.index + m[0].length)));
+}
+
+/**
+ * The module SUBPATHS of a pattern that end in `.js` — which Jelly never
+ * matches: it names a module `lodash/trim`, whether the app writes
+ * `lodash/trim` or `lodash/trim.js`, so `<lodash/trim.js>` silently matches
+ * nothing (measured 2026-12-07 on both import spellings). A package whose NAME
+ * ends in `.js` (`<chart.js>`, `<highlight.js/lib/core>`) is not a subpath and
+ * is fine. Every brace alternative is checked.
+ */
+export function jsSubpathModules(pattern: string): string[] {
+  const out: string[] = [];
+  for (const m of pattern.matchAll(/<([^<>]+)>/g)) {
+    for (const alt of expandModuleBraces(m[1]!.trim())) {
+      const parts = alt.split('/');
+      const pkgLen = alt.startsWith('@') ? 2 : 1;
+      if (parts.length > pkgLen && /\.js$/.test(alt)) out.push(alt);
+    }
+  }
+  return out;
+}
+
 export const apiPatternSchema = z
   .string()
   .min(1)
+  .superRefine((pattern, ctx) => {
+    const bad = jsSubpathModules(pattern);
+    if (bad.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          `module subpath ${bad.map((b) => `"${b}"`).join(', ')} ends in ".js", which never matches: ` +
+          `Jelly names the module without the extension whatever the import spells — write ` +
+          `"${bad[0]!.replace(/\.js$/, '')}" instead.`,
+      });
+    }
+  })
   .describe('A Jelly access-path detection pattern, e.g. "call <lodash>.template".');
 
 /**
@@ -144,6 +185,49 @@ export const vulnerableFunctionSpecSchema = z
      * Purely a RELEVANCE gate; it never changes the reachability verdict.
      */
     requiresFeature: z.enum(PROJECT_FEATURES).optional(),
+    /**
+     * The framework FEATURES this advisory needs to be exposed (Next.js exposure
+     * checks, `analysis/next-exposure.ts`): `all` must every one be on, `any` at
+     * least one; `host` lists conditions only the deployment knows. Additive: it
+     * yields an `exposure` field on the finding and never changes the verdict.
+     */
+    exposure: z
+      .object({
+        all: z.array(z.enum(EXPOSURE_FEATURES)).min(1).optional(),
+        any: z.array(z.enum(EXPOSURE_FEATURES)).min(1).optional(),
+        host: z.array(z.enum(HOST_CONDITIONS)).min(1).optional(),
+        /**
+         * Version-dependent FACTS per feature (`analysis/exposure-version-facts.ts`):
+         * for each listed feature, conditions tried in order — `versions` is a semver
+         * range over the installed version, `facts` what holds there. A detector never
+         * compares a version itself; without data here a version-dependent feature
+         * reads `unknown`.
+         */
+        when: z
+          .record(
+            z.enum(EXPOSURE_FEATURES),
+            z
+              .array(
+                z
+                  .object({
+                    versions: z.string().min(1),
+                    facts: z.record(z.string(), z.union([z.boolean(), z.string()])),
+                    note: z.string().optional(),
+                  })
+                  .strict(),
+              )
+              .min(1),
+          )
+          .optional(),
+      })
+      .strict()
+      .refine((e) => (e.all?.length ?? 0) + (e.any?.length ?? 0) > 0, { message: 'exposure needs at least one feature in `all` or `any`' })
+      .superRefine((e, ctx) => {
+        if (!e.when) return;
+        for (const message of validateWhen(e.when as ExposureWhen, [...(e.all ?? []), ...(e.any ?? [])]))
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: ['when'] });
+      })
+      .optional(),
     /**
      * Marks the spec as PACKAGE-LEVEL / informational: detection is by presence
      * (`import`/`read`/`component`), not a taint-traceable `call` sink, so the

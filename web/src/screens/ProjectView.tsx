@@ -11,9 +11,11 @@ import {
   deleteScan,
   runScan,
   setAppPackages,
+  setRuntimeScripts,
+  setDeployment,
   setApproxTimeout,
   setApproxModuleTimeout,
-  setMaxIndirections,
+  setMaxIndirections, setMaxScopePackages,
   streamJob,
 } from '../api';
 import type { Overview, Project, Scan, ScanTrendPoint } from '../types';
@@ -33,6 +35,8 @@ const APPROX_TIMEOUT_DEFAULT = 300;
 const APPROX_MODULE_TIMEOUT_DEFAULT = 120;
 /** `DEFAULT_MAX_INDIRECTIONS` on the server. */
 const MAX_INDIRECTIONS_DEFAULT = 3;
+/** `DEFAULT_MAX_SCOPE_PACKAGES` on the server. */
+const MAX_SCOPE_PACKAGES_DEFAULT = 6;
 
 interface Run {
   status: 'queued' | 'running' | 'done' | 'error';
@@ -95,6 +99,8 @@ export function ProjectView() {
   // this control may test it for truthiness.
   const [maxIndirDraft, setMaxIndirDraft] = useState(String(MAX_INDIRECTIONS_DEFAULT));
   const [maxIndirSaving, setMaxIndirSaving] = useState(false);
+  const [maxScopeDraft, setMaxScopeDraft] = useState(String(MAX_SCOPE_PACKAGES_DEFAULT));
+  const [maxScopeSaving, setMaxScopeSaving] = useState(false);
   // Deep ('auto') data flow is now the DEFAULT, so this control opts DOWN to the
   // fast app-only pass rather than up. Left as an escape hatch: app-only is much
   // cheaper (it is the only scope the in-house backend can serve) and is the right
@@ -205,6 +211,7 @@ export function ProjectView() {
         // `typeof === 'number'` and NOT a truthiness test: 0 is unbounded, and
         // `if (p.maxIndirections)` would silently show the default instead.
         if (typeof p.maxIndirections === 'number') setMaxIndirDraft(String(p.maxIndirections));
+        if (typeof p.maxScopePackages === 'number') setMaxScopeDraft(String(p.maxScopePackages));
         // Same rule, same reason: here 0 means the watchdog is off.
         if (typeof p.approxModuleTimeoutSec === 'number')
           setApproxModuleDraft(String(p.approxModuleTimeoutSec));
@@ -430,6 +437,44 @@ export function ProjectView() {
             />
             {maxIndirDraft === '0' && <span className="muted small">unbounded</span>}
             {maxIndirSaving && <span className="muted small">saving…</span>}
+          </label>
+    );
+  }
+
+  function maxScopePackagesField() {
+    return (
+          <label
+            className="muted small"
+            style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8 }}
+            title="Cap on a package's analysis scope: its production dependency path plus every package that depends on it. A hoisted utility (lodash under a charting library) can drag a whole family into one analysis and exhaust the heap. A capped package is a REDUCED analysis — a 'no path' reads unknown, never not-reachable. 0 = no cap."
+          >
+            Max scope packages:
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={maxScopeDraft}
+              disabled={analysisOpen || scanning || maxScopeSaving}
+              onChange={(e) => setMaxScopeDraft(e.target.value)}
+              onBlur={async () => {
+                const parsed = parseInt(maxScopeDraft, 10);
+                // `>= 0`, never truthiness: 0 is "no cap".
+                const value = Number.isFinite(parsed) && parsed >= 0 ? parsed : MAX_SCOPE_PACKAGES_DEFAULT;
+                setMaxScopeDraft(String(value));
+                if (!id || project?.maxScopePackages === value) return;
+                setMaxScopeSaving(true);
+                try {
+                  setProject(await setMaxScopePackages(id, value));
+                } catch (e) {
+                  setError((e as Error).message);
+                } finally {
+                  setMaxScopeSaving(false);
+                }
+              }}
+              style={{ width: 72 }}
+            />
+            {maxScopeDraft === '0' && <span className="muted small">no cap</span>}
+            {maxScopeSaving && <span className="muted small">saving…</span>}
           </label>
     );
   }
@@ -685,6 +730,7 @@ export function ProjectView() {
                 {approxTimeoutField()}
                 {approxModuleTimeoutField()}
                 {maxIndirectionsField()}
+                {maxScopePackagesField()}
               </div>
             </div>
             <button className="accent" disabled={scanning || !overview} onClick={scan}>
@@ -696,6 +742,14 @@ export function ProjectView() {
 
       {project && (
         <AppPackagesCard
+          project={project}
+          disabled={anyRunning || scanning}
+          onSaved={setProject}
+        />
+      )}
+
+      {project && (
+        <RuntimeScriptsCard
           project={project}
           disabled={anyRunning || scanning}
           onSaved={setProject}
@@ -788,6 +842,7 @@ export function ProjectView() {
               {approxTimeoutField()}
               {approxModuleTimeoutField()}
               {maxIndirectionsField()}
+                {maxScopePackagesField()}
             </div>
           </div>
 
@@ -1039,6 +1094,128 @@ export function ProjectView() {
  * Deliberately NOT the same thing as the per-package analysis scope below (which is
  * derived from the vulnerable package's dependency path).
  */
+function RuntimeScriptsCard({
+  project,
+  disabled,
+  onSaved,
+}: {
+  project: Project;
+  disabled: boolean;
+  onSaved: (p: Project) => void;
+}) {
+  const names = project.runtimeScripts ?? [];
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const persist = async (next: string[]) => {
+    setSaving(true);
+    setErr(null);
+    try {
+      onSaved(await setRuntimeScripts(project.id, next));
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  // Saves on Enter, Add AND blur — the same rule as the app-packages field.
+  const add = async () => {
+    const more = draft.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    if (more.length === 0) return;
+    setDraft('');
+    await persist([...new Set([...names, ...more])]);
+  };
+  return (
+    <div className="card">
+      <p className="eyebrow" style={{ margin: 0 }}>Application scope</p>
+      <h2 style={{ margin: '2px 0 0' }}>Runtime scripts</h2>
+      <p className="muted small" style={{ margin: '4px 0 12px' }}>
+        <code>package.json</code> scripts that run <b>in production</b> — a custom server started with{' '}
+        <code>npm run serve</code>. Their entry files are analysed as part of the app runtime. Every
+        other script is reported separately, as an <b>npm-script context</b> on each finding, and never
+        changes the app-runtime verdict. Leave empty when production runs only the app's own entry.
+      </p>
+      {names.length > 0 && (
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+          {names.map((n) => (
+            <span key={n} className="pill mono" style={{ display: 'inline-flex', gap: 6 }}>
+              {n}
+              <button className="ghost pill-x" title={`Remove ${n}`} disabled={disabled || saving} onClick={() => persist(names.filter((x) => x !== n))}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <input
+          style={{ flex: '1 1 320px' }}
+          placeholder="serve  start:prod  (script names, space or comma separated)"
+          value={draft}
+          disabled={disabled || saving}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              add();
+            }
+          }}
+          onBlur={() => void add()}
+        />
+        <button className="accent" disabled={disabled || saving || !draft.trim()} onClick={add}>
+          {saving ? 'Saving…' : 'Add'}
+        </button>
+      </div>
+      <div className="row" style={{ gap: 12, flexWrap: 'wrap', marginTop: 14, alignItems: 'center' }}>
+        <label className="small">
+          Deployment{' '}
+          <select
+            value={project.deployment ?? 'self-hosted'}
+            disabled={disabled || saving}
+            title="Advisories that only affect self-hosted deployments read not-exposed only when this is set to managed. Never inferred."
+            onChange={async (e) => onSaved(await setDeployment(project.id, { deployment: e.target.value === 'managed' ? 'managed' : null }))}
+          >
+            <option value="self-hosted">self-hosted (default)</option>
+            <option value="managed">managed hosting</option>
+          </select>
+        </label>
+        <label className="small" title="Off by default. When on, each npm script that loads a vulnerable package gets its own analysis pass (slower): reachable / data flow from argv, env, file reads and stdin.">
+          <input
+            type="checkbox"
+            checked={project.scriptAnalysis === 'analyze'}
+            disabled={disabled || saving}
+            onChange={async (e) => onSaved(await setDeployment(project.id, { scriptAnalysis: e.target.checked ? 'analyze' : null }))}
+          />{' '}
+          Analyse npm scripts
+        </label>
+        <label className="small" title="On by default. localStorage / sessionStorage reads count as a lower-trust source, consulted only for a vulnerable call no direct source reaches. Such a finding is review level: labelled, filterable, never confirmed. Applies to the next analysis.">
+          <input
+            type="checkbox"
+            checked={project.storageSources !== false}
+            disabled={disabled || saving}
+            onChange={async (e) => onSaved(await setDeployment(project.id, { storageSources: e.target.checked }))}
+          />{' '}
+          Stored data as a source (review level)
+        </label>
+        <label className="small">
+          Production host OS{' '}
+          <select
+            value={project.hostOs ?? ''}
+            disabled={disabled || saving}
+            onChange={async (e) => onSaved(await setDeployment(project.id, { hostOs: (e.target.value || null) as 'windows' | 'linux' | 'macos' | null }))}
+          >
+            <option value="">not declared</option>
+            <option value="linux">Linux</option>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+          </select>
+        </label>
+      </div>
+      {err && <p className="error" style={{ margin: '10px 0 0' }}>{err}</p>}
+    </div>
+  );
+}
+
 function AppPackagesCard({
   project,
   disabled,

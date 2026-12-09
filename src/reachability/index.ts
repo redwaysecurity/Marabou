@@ -1,3 +1,4 @@
+import { fromReportPath, toReportPath } from '../util/report-paths.js';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -14,7 +15,24 @@ import { startMemoryWatchdog } from '../util/memory-watchdog.js';
 import { loadSpecs, loadSpecsFromPath } from './spec/loader.js';
 import { specIsInformational, specPatterns, type ProjectFeature, type VulnerableFunctionSpec } from './spec/schema.js';
 import { specsToJellyVulnFile } from './spec/to-jelly.js';
-import { detectEntryPoints } from './entrypoints/detect.js';
+import { findWorkspaceRoot } from './entrypoints/workspace-source.js';
+import { withWorkerEntries } from './entrypoints/workers.js';
+import { detectEntryPoints, EntryPointError } from './entrypoints/detect.js';
+import type { ExposureSummary, FindingExposure } from './analysis/next-exposure.js';
+import { detectScriptContexts, type FindingContext, type ReportContext, type ScriptExposure } from './scripts/contexts.js';
+
+/**
+ * The app's entry points plus the entry files of the scripts named in
+ * `runtimeScripts` (a custom production server). Shared by the engine, the
+ * orchestrator and the server's closure, so all three root at the same files.
+ */
+export async function withRuntimeScriptEntries(projectPath: string, entryPoints: string[], runtimeScripts?: string[]): Promise<string[]> {
+  if (!runtimeScripts?.length) return entryPoints;
+  const det = await detectScriptContexts(projectPath, { runtimeScripts });
+  for (const w of det.warnings) logger.warn(w);
+  return [...new Set([...entryPoints, ...det.runtimeEntries])];
+}
+import { noEntryPointsReport } from './analysis/no-entry-report.js';
 import { resolvePlatform, type Platform } from './platform.js';
 import { resolveAppModuleClosure } from './entrypoints/resolve.js';
 import { runJelly } from './jelly/adapter.js';
@@ -39,7 +57,7 @@ import { classifyDynamicLoadSites } from './analysis/dynamic-requires.js';
 import { computeLoadClosure } from './analysis/load-closure.js';
 import { apiProbeFor } from './analysis/api-absence.js';
 import type { ApiUsageIndex } from './analysis/api-usage-probe.js';
-import { verdictForSpec, type VerdictContext } from './analysis/verdict.js';
+import { verdictForSpec, type VerdictContext, chooseTarget } from './analysis/verdict.js';
 import { confirmedCount, isConfirmed } from './confirmed.js';
 import { detectProjectFeatures, featureGatedOut, type ProjectFeatures } from './analysis/project-features.js';
 import { beautifyAround, isMinifiedSource, offsetOf } from './util/beautify.js';
@@ -126,6 +144,12 @@ export interface ReachabilityOptions {
    */
   appPackages?: string[];
   /**
+   * package.json scripts that run in PRODUCTION (`--runtime-scripts`, the project's
+   * runtime scripts): their entry files join the app's entry points. Every other
+   * script is an npm-script context, reported beside the verdict and never in it.
+   */
+  runtimeScripts?: string[];
+  /**
    * Full mode: descend into ALL dependencies (analyze node_modules). It is the
    * only scope whose `reducedAnalysis` is false, i.e. the only one that lets the
    * CALL GRAPH emit `not-reachable`.
@@ -151,6 +175,14 @@ export interface ReachabilityOptions {
   fullMode?: boolean;
   /** Bound Jelly's points-to fixpoint (--max-indirections). */
   maxIndirections?: number;
+  /**
+   * The caller closure behind `includePackages` was CAPPED by the caller
+   * (`analysisScope`): `size` packages analysed out of `size + dropped`, cap
+   * `cap`. The run is then reduced — a dropped caller may be the one that
+   * matters — so "no path" reads `unknown`, never `not-reachable`, and the report
+   * says so (`scope`, `reducedReason: 'caller-closure-capped'`).
+   */
+  scopeCap?: { cap: number; size: number; dropped: number };
   /**
    * Framework invocation models (`framework/registry.ts`): synthetic call-graph
    * edges for callbacks a framework invokes but JavaScript never calls — a React
@@ -205,6 +237,11 @@ export interface ReachabilityOptions {
    * off by default. Over-approximation-safe (only adds `reaches`).
    */
   networkSources?: boolean;
+  /** Opt-in (`--navigation-sinks`): report user input reaching location.href / assign / replace / window.open. */
+  navigationSinks?: boolean;
+  storageSources?: boolean;
+  /** A script-context pass (phase B): detect argv / env / file-read / stdin sources too. */
+  scriptSources?: boolean;
   /**
    * OPT-IN wall-clock budget (seconds) for the taint value-flow solve. Default
    * (undefined / 0) is UNBOUNDED — a full fixpoint, so no source→sink flow (and
@@ -324,6 +361,8 @@ export interface ReachabilityOptions {
       unresolved?: string[];
       unresolvedPackages?: { pkg: string; count: number; expected?: string }[];
       frameworkRuntime?: Set<string>;
+      /** Why each `frameworkRuntime` package was force-added (see load-closure.ts). */
+      frameworkRuntimeWhy?: Record<string, string>;
       /** The API-usage probe collected for the run's specs (see analysis/api-usage-probe.ts). */
       apiUsage?: ApiUsageIndex;
     };
@@ -374,10 +413,54 @@ export const DEFAULT_APPROX_MODULE_TIMEOUT_SEC = JELLY_DEFAULT_APPROX_MODULE_TIM
  * manufacture a false "safe"; `analysisReduced` already accounts for it (see the
  * `reducedAnalysis` computation below), and the web already runs reduced anyway.
  *
- * The CLI keeps its own default of "unbounded" — this is the server's policy, not
- * the engine's.
+ * ONE default for both surfaces (`effectiveMaxIndirections`): the server always
+ * applied it, the CLI used to run unbounded, and the 2026-12-02 CLI-vs-web audit
+ * traced every taint-level difference between them to that gap. The engine
+ * itself still reads "no option" as unbounded — the default is applied by the
+ * callers, so a library consumer that passes nothing is not silently bounded.
  */
 export const DEFAULT_MAX_INDIRECTIONS = 3;
+
+/**
+ * Default cap on a per-package analysis SCOPE (prod path ∪ caller closure, in
+ * packages). Measured on 2026-12-03 on the audit's micro-frontend project (lodash
+ * under a 28-package charting family, heap 8192 MB): scopes of 2, 4 and 6 ran
+ * Jelly at 3.7–3.8 GB; 8 lost the approx attempt and finished without it at
+ * 7.6 GB; 10 and above died at the cap. Every corpus case has a scope of 3 or
+ * fewer, so 6 caps none of them. 0 = no cap. Shared by the CLI
+ * (`--max-scope-packages`) and the server (`projects.max_scope_packages`).
+ */
+export const DEFAULT_MAX_SCOPE_PACKAGES = 6;
+
+/** Same precedence as `effectiveMaxIndirections`: request > stored > default; 0 = no cap (undefined). */
+export function effectiveMaxScopePackages(
+  requested: number | undefined,
+  stored: number | null | undefined = undefined,
+): number | undefined {
+  const chosen =
+    typeof requested === 'number' && Number.isInteger(requested) && requested >= 0
+      ? requested
+      : (stored ?? DEFAULT_MAX_SCOPE_PACKAGES);
+  return chosen === 0 ? undefined : chosen;
+}
+
+/**
+ * The fixpoint bound a run uses, resolved the same way on the CLI and the server:
+ * an explicit request > the project's stored value (web) > `DEFAULT_MAX_INDIRECTIONS`.
+ * **0 means UNBOUNDED** and is spelled by returning `undefined`, because that is
+ * what `runReachability` reads as "no bound"; passing 0 through would bound the
+ * fixpoint at zero rounds. Every test is `>= 0`, never truthiness: 0 is a value.
+ */
+export function effectiveMaxIndirections(
+  requested: number | undefined,
+  stored: number | null | undefined = undefined,
+): number | undefined {
+  const chosen =
+    typeof requested === 'number' && Number.isInteger(requested) && requested >= 0
+      ? requested
+      : (stored ?? DEFAULT_MAX_INDIRECTIONS);
+  return chosen === 0 ? undefined : chosen;
+}
 
 /**
  * A SUGGESTED wall-clock budget (seconds) for the taint value-flow solve, for a
@@ -401,6 +484,10 @@ const FULL_MODE_DISCLAIMER =
 
 /** A reachability finding enriched with spec metadata. */
 export interface ReachabilityFindingFull extends ReachabilityFinding {
+  /** Whether the framework feature this advisory needs is enabled in the project (Next.js exposure checks). */
+  exposure?: FindingExposure;
+  /** This advisory's verdict per npm script — beside the app-runtime verdict, never in it. */
+  contexts?: FindingContext[];
   aliases: string[];
   vulnerableSymbol?: string;
   /** Rich CVE/advisory prose from the spec (`description`), surfaced verbatim. */
@@ -451,6 +538,17 @@ export interface ReachabilityReport {
   generatedAt: string;
   entryPoints: string[];
   /**
+   * The project's npm-script contexts (attached by the CLI and the server, never
+   * by the engine): each package.json script with its own static load closure.
+   */
+  contexts?: ReportContext[];
+  /** Exposure outcomes over the findings that carry one (attached by the surfaces). */
+  exposure?: ExposureSummary;
+  /** Warnings from script detection (a server-looking script, an unknown runtime script). */
+  scriptWarnings?: string[];
+  /** The advisories some script does not prove unreachable (the CLI summary's npm-scripts block). */
+  scriptExposure?: ScriptExposure[];
+  /**
    * How Jelly's scope was set:
    *  - `ignore-deps` (default): only the app's own source analyzed (no descent).
    *  - `full`: all dependencies analyzed (--full-mode).
@@ -491,7 +589,20 @@ export interface ReachabilityReport {
      * "out of memory" would suggest — so the cause is carried, not inferred.
      */
     approxDroppedReason?: 'timeout' | 'heap-pressure' | 'heap-cap' | 'os-oom' | 'native-abort' | 'silent-exit' | 'unknown';
+    /**
+     * The points-to fixpoint bound this run used (`--max-indirections`): a number,
+     * `null` for unbounded, absent when no Jelly run took place (a Jelly-less
+     * fast path). Printed by both surfaces so two runs can be compared on it.
+     */
+    maxIndirections?: number | null;
   };
+  /**
+   * The per-package scope this run analysed (prod path ∪ caller closure) and the
+   * cap applied to it, when the caller computed one. Printed on both surfaces.
+   */
+  scope?: { size: number; cap: number | null; capped: boolean; dropped: number };
+  /** Why `analysisReduced` is true when a reason beyond scope/bound/timeout applies. */
+  reducedReason?: 'caller-closure-capped';
   specCount: number;
   /** Specs whose package+version actually applies to this project. */
   applicableSpecCount: number;
@@ -570,6 +681,9 @@ export async function applyTaintPass(
     appFiles: string[];
     platform: Platform;
     networkSources: boolean;
+    navigationSinks?: boolean;
+    storageSources?: boolean;
+    scriptSources?: boolean;
     taintTimeoutSec: number;
     contextLines: number;
     taintScope?: 'auto' | 'app-only' | 'include-packages' | 'full';
@@ -617,6 +731,9 @@ export async function applyTaintPass(
       appFiles,
       advisories: targets,
       networkSources,
+      ...(opts.scriptSources ? { scriptSources: true } : {}),
+      ...(opts.navigationSinks ? { navigationSinks: true } : {}),
+      ...(opts.storageSources ? { storageSources: true } : {}),
       platform,
       timeoutSec: taintTimeoutSec,
       ...(opts.taintScope ? { scope: opts.taintScope } : {}),
@@ -640,7 +757,7 @@ export async function applyTaintPass(
         const f = byId.get(advisoryId);
         if (f) {
           f.taint = info;
-          for (const sink of info.sinks ?? []) {
+          for (const sink of [...(info.sinks ?? []), ...(info.reviewSinks ?? [])]) {
             sink.code = await extractSnippetAt(sink.file, sink.line, projectPath, contextLines);
           }
         }
@@ -648,7 +765,7 @@ export async function applyTaintPass(
     }
     // Built-in DOM-XSS: a spec-less finding when user input reaches a DOM sink.
     if (result.domXss?.status === 'reaches') {
-      for (const sink of result.domXss.sinks ?? []) {
+      for (const sink of [...(result.domXss.sinks ?? []), ...(result.domXss.reviewSinks ?? [])]) {
         sink.code = await extractSnippetAt(sink.file, sink.line, projectPath, contextLines);
       }
       findings.push({
@@ -665,7 +782,8 @@ export async function applyTaintPass(
         versionRange: '',
         installedVersions: [],
         taint: result.domXss,
-        confirmed: true,
+        // Reached only from stored data → review level, not confirmed.
+        confirmed: result.domXss.trust !== 'stored',
         informational: false,
       });
       summary['used-in-app']++;
@@ -678,6 +796,12 @@ export async function applyTaintPass(
         package: '<webview>',
         cwe: 'CWE-94',
         symbol: 'WebView JavaScript injection (untrusted injectJavaScript payload)',
+      },
+      'web-navigation': {
+        advisoryId: 'MARABOU-DOM-NAVIGATION',
+        package: '<dom>',
+        cwe: 'CWE-601',
+        symbol: 'Navigation to an untrusted URL (open redirect / javascript: URL)',
       },
       'open-url': {
         advisoryId: 'MARABOU-RN-OPEN-URL',
@@ -827,10 +951,21 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
     entryPoints = options.precomputed.entryPoints;
   } else {
     progress.phase(`Detecting ${platform} entry points (where execution starts)`);
-    entryPoints = await detectEntryPoints(projectPath, {
-      entryPoints: options.entryPoints,
-      platform,
-    });
+    try {
+      entryPoints = await detectEntryPoints(projectPath, {
+        entryPoints: options.entryPoints,
+        platform,
+      });
+      entryPoints = await withRuntimeScriptEntries(projectPath, entryPoints, options.runtimeScripts);
+    } catch (err) {
+      // No entry point is an ANSWER, not a crash: every applicable advisory is
+      // `unknown` (no-entry-points) with the detector's hint. Anything else
+      // (an explicit --entry that does not exist is also an EntryPointError, but
+      // one the user asked for) still fails loudly.
+      if (!(err instanceof EntryPointError) || options.entryPoints?.length) throw err;
+      logger.warn(`${err.message} Reporting every applicable advisory as unknown (no entry point).`);
+      return noEntryPointsReport(projectPath, specs, applicable, installedVersions, err, scopeMode);
+    }
   }
 
   const summary: Record<Verdict, number> = {
@@ -875,6 +1010,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
   // from import strings, so node_modules is not required.
   if (!ignoreDependencies) await ensureNodeModules(projectPath);
 
+  // A script pass also matches patterns that name ANOTHER package (see to-jelly.ts).
   const { vulnFile, idToSpec } = specsToJellyVulnFile(applicable);
 
   // Analyze the whole app source graph, not just the entry file: Jelly's `.js`
@@ -899,6 +1035,8 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       projectPath,
       options.appPackages ?? [],
     );
+    // Worker scripts start on their own: root the call graph at them too.
+    entryPoints = await withWorkerEntries(entryPoints, analysisEntries);
   }
   const inPackages = options.appPackages?.length
     ? analysisEntries.filter((f) => f.includes(`${path.sep}node_modules${path.sep}`)).length
@@ -979,7 +1117,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
 
   // Reduced = scope-limited/bounded OR truncated by timeout → collapse
   // not-reachable to unknown in the verdict engine.
-  const reducedAnalysis = reducedScope || jelly.truncated;
+  const reducedAnalysis = reducedScope || jelly.truncated || Boolean(options.scopeCap);
 
   progress.phase('Walking the call graph from the entry points (the reachability verdict)');
 
@@ -1083,6 +1221,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
         unresolved: closure.unresolved,
         unresolvedPackages: closure.unresolvedPackages,
         frameworkRuntime: closure.frameworkRuntime,
+        frameworkRuntimeWhy: closure.frameworkRuntimeWhy,
         ...(closure.apiUsage ? { apiUsage: closure.apiUsage } : {}),
       };
       if (closure.bounded) {
@@ -1125,6 +1264,15 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       reducedAnalysis,
       staticLoadProof,
     });
+    // Under a capped scope EVERY unknown may be the cap's doing: a "no match"
+    // as much as a "no path", since the call site can sit in a dropped caller
+    // (lodash under a charting family: the chart packages call it, not the app).
+    if (options.scopeCap && finding.verdict === 'unknown') {
+      finding.reason +=
+        ` The analysis scope was capped at ${options.scopeCap.cap} packages (${options.scopeCap.size} analysed, ` +
+        `${options.scopeCap.dropped} caller(s) left out), so a caller that reaches this API may not have been analysed; ` +
+        `raise --max-scope-packages (web: the project's scope cap) to widen it.`;
+    }
     summary[finding.verdict]++;
     // Source snippets around the actual vulnerable call site(s) (if any matched).
     const codeContext = await extractCodeContext(jelly.matches[jellyId] ?? [], projectPath, contextLines);
@@ -1133,9 +1281,10 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
     // matches (targets) and the traced entry→call-site path (evidence).
     const targetFns = model.matchFunctionIndices(jelly.matches[jellyId] ?? []);
     const reachableTargets = targetFns.filter((i) => reachable.has(i));
+    // The same site the verdict's evidence path leads to (order-independent).
     const evidenceNodeIds =
       reachableTargets.length > 0
-        ? model.pathIndicesTo(reachableTargets[0]!, parent)
+        ? model.pathIndicesTo(chooseTarget(reachableTargets, model, parent), parent)
         : targetFns;
     for (const t of targetFns) if (reachable.has(t)) subgraphTargets.add(t);
 
@@ -1164,7 +1313,11 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       installedVersions: installedVersions.get(spec.package) ?? [],
       // Recomputed after the taint pass attaches `taint` below.
       confirmed: false,
-      informational: specIsInformational(spec),
+      // A static-load `not-reachable` is a package-presence conclusion (the app
+      // cannot load it), not a matched call — informational, exactly as the
+      // Jelly-less fast paths report it, so the flag does not depend on which
+      // path happened to decide the package.
+      informational: finding.provedBy === 'static-load' ? true : specIsInformational(spec),
       ...(spec.requiresFeature ? { requiresFeature: spec.requiresFeature } : {}),
       // A framework-runtime advisory whose required feature is confidently absent →
       // not applicable to this project (kept, but out of the relevant cut).
@@ -1262,6 +1415,9 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       appFiles: analysisEntries,
       platform,
       networkSources: options.networkSources ?? false,
+      ...(options.scriptSources ? { scriptSources: true } : {}),
+      ...(options.navigationSinks ? { navigationSinks: true } : {}),
+      ...(options.storageSources ? { storageSources: true } : {}),
       // UNBOUNDED by default — see `taintTimeoutSec`; a cap could drop a real
       // flow and miss an exploitable, which we refuse.
       taintTimeoutSec: options.taintTimeoutSec ?? 0,
@@ -1346,9 +1502,22 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
   return {
     project: projectPath,
     generatedAt: new Date().toISOString(),
-    entryPoints,
+    // Reports never carry an absolute path besides `project` itself.
+    entryPoints: entryPoints.map((e) => toReportPath(e, projectPath)),
     scopeMode,
-    analysisReduced: reducedAnalysis,
+    // A report that consists ONLY of static-load proofs is not reduced: those
+    // conclusions rest on the load closure, which the bounded/scoped Jelly run
+    // cannot weaken — the same `analysisReduced: false` the fast path reports.
+    analysisReduced:
+      reducedAnalysis && !(findings.length > 0 && findings.every((f) => f.provedBy === 'static-load')),
+    ...(options.scopeCap
+      ? {
+          scope: { size: options.scopeCap.size, cap: options.scopeCap.cap, capped: true, dropped: options.scopeCap.dropped },
+          reducedReason: 'caller-closure-capped' as const,
+        }
+      : effectiveInclude
+        ? { scope: { size: effectiveInclude.length, cap: null, capped: false, dropped: 0 } }
+        : {}),
     includedPackages: effectiveInclude,
     jelly: {
       analysisErrors: jelly.analysisErrors,
@@ -1356,6 +1525,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       reachablePackages: jelly.reachable.packages.length,
       reachableUnresolvedCalls,
       truncated: jelly.truncated,
+      maxIndirections: options.maxIndirections ?? null,
       // approxDropped ⇒ approx was requested but crashed and we fell back to a
       // plain static run, so it did NOT contribute — report it as off, and say
       // so explicitly rather than leaving the analyst to infer it from a missing
@@ -1408,19 +1578,38 @@ export async function collectInstalledVersions(projectPath: string): Promise<Map
  * clear, actionable error instead.
  */
 export async function ensureNodeModules(projectPath: string): Promise<void> {
-  const nm = path.join(projectPath, 'node_modules');
-  try {
-    const stat = await fs.stat(nm);
-    if (stat.isDirectory()) return;
-  } catch {
-    /* missing */
-  }
+  if (await hasNodeModules(projectPath)) return;
   throw new MarabouError(
     `node_modules not found in ${projectPath}.`,
     'Reachability needs the installed dependencies — Jelly resolves library ' +
       'imports through node_modules. Run `npm install` (or `yarn install`) in the ' +
       'project first; without it every verdict would be a misleading "not loaded".',
   );
+}
+
+/**
+ * Whether the project's dependencies are installed: `node_modules` in the
+ * project directory, or — for a workspace MEMBER, whose dependencies npm/pnpm/
+ * yarn hoist to the monorepo root — in a directory between it and its workspace
+ * root. Node resolves upward the same way; requiring the folder in the member
+ * itself made every member of a hoisted monorepo a hard error (corpus
+ * COV-monorepo-workspaces, 2026-12-07).
+ */
+export async function hasNodeModules(projectPath: string): Promise<boolean> {
+  const start = path.resolve(projectPath);
+  const root = await findWorkspaceRoot(start).catch(() => start);
+  let dir = await fs.realpath(start).catch(() => start);
+  for (;;) {
+    try {
+      if ((await fs.stat(path.join(dir, 'node_modules'))).isDirectory()) return true;
+    } catch {
+      /* not here */
+    }
+    if (dir === root) return false;
+    const up = path.dirname(dir);
+    if (up === dir || !dir.startsWith(root)) return false;
+    dir = up;
+  }
 }
 
 /**
@@ -1535,7 +1724,7 @@ async function extractSnippetAt(
   contextLines: number,
 ): Promise<CodeSnippet | undefined> {
   if (focusLine < 1) return undefined;
-  const abs = path.isAbsolute(fileRef) ? fileRef : path.resolve(projectPath, fileRef);
+  const abs = fromReportPath(fileRef, projectPath);
   const lines = await fs
     .readFile(abs, 'utf8')
     .then((s) => s.split('\n'))
@@ -1553,8 +1742,7 @@ function spanSize(p: { startLine: number | null; startCol: number | null; endLin
 
 /** Path relative to the project when it lives under it, else the absolute path. */
 function displayPath(abs: string, projectPath: string): string {
-  const rel = path.relative(projectPath, abs);
-  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : abs;
+  return toReportPath(abs, projectPath);
 }
 
 /**

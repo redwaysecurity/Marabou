@@ -26,6 +26,15 @@ function PropChild(_ref: any) {
   return sink(pv); // @case:react-prop
 }
 
+// A class whose constructor stores its argument in a field — the node-forge
+// `new BigInteger(parsed.n)` shape: the INSTANCE must carry the argument's taint.
+class Holder {
+  v: unknown;
+  constructor(v: unknown) {
+    this.v = v;
+  }
+}
+
 // A local function the definition layer's call/return example passes through.
 function defTrim(p: string): string {
   return p.trim();
@@ -91,6 +100,63 @@ export default function App() {
     const eValues: string[] = [];
     eValues.push(q);
     const cContainerNested = { params: eValues };
+    // G: a DOM tree. The text becomes a node (`createComment`), the node is stored
+    // into the document (`appendChild`), and the whole document reaches the sink —
+    // the xmldom shape (`serializeToString(doc)`). Jelly has no DOM model, and a
+    // userland DOM buries the value in a linked list, so both halves are bridged.
+    const gDoc: any = new DOMParser().parseFromString('<export/>', 'text/xml');
+    gDoc.documentElement.appendChild(gDoc.createComment(q));
+    // I: the elements of a tainted array reach the callback's ELEMENT parameter —
+    // `line.split(',').map((cell) => trim(cell))`, the lodash corpus shape. The
+    // receiver→result half is passthrough-chain; this is the receiver→parameter half.
+    let iCell: unknown = '';
+    q.split(',').forEach((cell) => {
+      iCell = cell;
+    });
+    // H: a constructed instance handed whole to the sink.
+    const hInst = new Holder(q);
+    // J: a field read off a JSON.parse result, and a destructured one — the
+    // node-forge corpus shape (`JSON.parse(bundle).e` into a constructor).
+    const jParsed = JSON.parse(q);
+    const jField = jParsed.e;
+    const { n: jDes } = JSON.parse(q);
+    // K: destructuring a token-less (bridged) value — the node-forge
+    // `const [payload, sig] = bundle.split('.')` shape, array and object patterns.
+    // L: `String#match` is a derived value; and a callback receiver behind a
+    // `|| []` default — `(bundle.match(re) || []).map(pem => …)`, node-forge.
+    const lMatch = q.match(/./g);
+    let lCell: unknown = '';
+    (q.match(/./g) || []).forEach((c) => {
+      lCell = c;
+    });
+    // N: DOM content read off a tainted element, and a spread of it into a DOM
+    // mutator — `host.innerHTML = draft; form.append(...host.childNodes);
+    // sanitize(form)`, the dompurify corpus shape.
+    const nHost: any = document.createElement('div');
+    nHost.innerHTML = q;
+    const nText = nHost.textContent;
+    const nForm: any = document.createElement('form');
+    nForm.append(...nHost.childNodes);
+    // O: DOMImplementation factories — the doctype carries the system id, the
+    // document its doctype (`createDocumentType` → `createDocument` →
+    // `serializeToString(doc)`, the xmldom corpus shape).
+    const oImpl: any = document.implementation;
+    const oDoctype = oImpl.createDocumentType('feed', '-//Example//EN', q);
+    const oDoc = oImpl.createDocument(null, 'feed', oDoctype);
+    // M: the map RESULT holds what the callback returns — `chain = pems.map(pem
+    // => certificateFromPem(pem))`, node-forge. The receiver is CLEAN here so the
+    // chain-walk bridge (receiver → result) cannot explain the flow; `String(q)`
+    // stands in for the transforming call, a block body with `return` is the
+    // other shape.
+    const mMapped = ['x'].map(() => String(q));
+    const mBlock = ['x'].map(() => {
+      return String(q);
+    });
+    const [, kArr] = q.split('.');
+    const { 0: kObj } = q.split('.') as any;
+    // G': an attribute VALUE set on an element that reaches the sink.
+    const gEl: any = document.createElement('div');
+    gEl.setAttribute('data-note', q);
     // F: ES5 — the value crosses an intermediate function before reaching the
     // container. `es5Collect` is a plain function expression closing over a
     // container declared with `var`; the taint has to cross arg -> param, then
@@ -151,6 +217,21 @@ export default function App() {
       sink(cPropShorthand), // @case:object-property-shorthand
       sink(cPropIndirect), // @case:object-property-indirect
       sink(dValues), // @case:container-push
+      sink(gDoc), // @case:dom-append
+      sink(gEl), // @case:dom-set-attribute
+      sink(hInst), // @case:new-instance
+      sink(jField), // @case:parse-result-member
+      sink(jDes), // @case:parse-result-destructure
+      sink(lMatch), // @case:string-match
+      sink(lCell), // @case:match-logical-receiver
+      sink(nText), // @case:dom-content-read
+      sink(nForm), // @case:dom-content-read-spread
+      sink(oDoc), // @case:dom-implementation-factory
+      sink(mMapped), // @case:array-callback-result
+      sink(mBlock), // @case:array-callback-result-block
+      sink(kArr), // @case:destructure-array
+      sink(kObj), // @case:destructure-object
+      sink(iCell), // @case:array-callback-element
       sink(cContainerNested), // @case:container-nested
       sink(es5Bag), // @case:es5-closure-container
       sink(es5Cfg), // @case:es5-param-mutation

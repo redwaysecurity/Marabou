@@ -1,5 +1,7 @@
+import { applyNotExposedView, notExposedLast, parseNotExposedView } from '../exposure-view.js';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../index.js';
+import { isScriptOnlyExposure } from '../script-contexts.js';
 import { sendError } from './util.js';
 
 /**
@@ -13,19 +15,43 @@ import { sendError } from './util.js';
  * it, while `/api/findings/:id` loads on every visit to a finding.
  */
 export function registerFindingsRoutes(app: FastifyInstance, ctx: ServerContext): void {
-  app.get<{ Params: { id: string }; Querystring: { scanId?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { scanId?: string; scriptOnly?: string; review?: string; notExposed?: string; sort?: string } }>(
     '/api/projects/:id/vulnerabilities',
     async (req, reply) => {
       try {
-        return await ctx.repo.listVulnerabilities(
+        const rows = await ctx.repo.listVulnerabilities(
           req.params.id,
           req.query.scanId ? { scanId: req.query.scanId } : undefined,
         );
+        // `?scriptOnly=1`: only what the deployed app cannot reach but an npm
+        // script loads. A view; the default list stays app-runtime.
+        const scriptOnly = req.query.scriptOnly === '1' || req.query.scriptOnly === 'true';
+        // `?review=1`: only the review level — reached solely from stored data.
+        const review = req.query.review === '1' || req.query.review === 'true';
+        const out = scriptOnly ? rows.filter(isScriptOnlyExposure) : rows;
+        // `?notExposed=only|hide` and `?sort=exposure`: a view over the same rows.
+        const view = parseNotExposedView(req.query.notExposed);
+        if (!view) return reply.code(400).send({ error: '"notExposed" must be "only", "hide" or "all".' });
+        if (req.query.sort !== undefined && req.query.sort !== 'exposure') {
+          return reply.code(400).send({ error: '"sort" must be "exposure" (not-exposed findings last).' });
+        }
+        const viewed = applyNotExposedView(review ? out.filter((r) => r.review || r.reviewSinks > 0) : out, view);
+        return req.query.sort === 'exposure' ? notExposedLast(viewed) : viewed;
       } catch (err) {
         return sendError(reply, err);
       }
     },
   );
+
+  app.get<{ Params: { id: string } }>('/api/analyses/:id/contexts', async (req, reply) => {
+    try {
+      const out = await ctx.repo.getAnalysisContexts(req.params.id);
+      if (!out) return reply.code(404).send({ error: `Unknown analysis: ${req.params.id}` });
+      return out;
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
 
   app.get<{ Params: { id: string } }>('/api/findings/:id', async (req, reply) => {
     try {

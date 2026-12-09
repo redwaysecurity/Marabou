@@ -6,6 +6,7 @@
 - advisoryId: GHSA-8h8q-6873-q5fj
   aliases: []
   package: next
+  exposure: { all: [app-router] }
   versionRange: ">=13.0.0 <15.5.16 || >=16.0.0 <16.2.5"
   vulnerableSymbol: "Next.js framework runtime — Next.js Vulnerable to Denial of Service with Server Components"
   apiPattern:

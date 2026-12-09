@@ -1,0 +1,13 @@
+# Hermetic fixture spec: the vulnerable API is `new Socket(url)`.
+- advisoryId: GHSA-ctor-0000-0001
+  package: tinyws
+  versionRange: "<2.0.0"
+  vulnerableSymbol: "new Socket(url) — the URL is used unvalidated"
+  apiPattern:
+    - "call <tinyws>.Socket"
+- advisoryId: GHSA-ctor-0000-0002
+  package: tinyws
+  versionRange: "<2.0.0"
+  vulnerableSymbol: "Socket#isAllowedBy(policy) — wrong answer for a crafted socket URL"
+  apiPattern:
+    - "call <tinyws>.Socket().isAllowedBy"

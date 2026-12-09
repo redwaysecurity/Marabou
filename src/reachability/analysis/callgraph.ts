@@ -1,3 +1,4 @@
+import { toReportPath } from '../../util/report-paths.js';
 import path from 'node:path';
 import {
   ANONYMOUS_FUNCTION,
@@ -523,7 +524,7 @@ export class CallGraphModel {
     return {
       package: APP_PACKAGE_SENTINEL,
       version: APP_VERSION_SENTINEL,
-      file: path.relative(this.projectPath, fn.absFile).replace(/\\/g, '/'),
+      file: toReportPath(fn.absFile, this.projectPath),
       functionName: ANONYMOUS_FUNCTION,
       line: fn.loc.startLine ?? -1,
     };

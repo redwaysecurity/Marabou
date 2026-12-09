@@ -33,6 +33,12 @@ export interface TaintSourceHit {
    * is passed DIRECTLY into a call, so the call result carries the taint.
    */
   anchor?: 'call';
+  /**
+   * The AST node type of a NAMELESS hit (`MemberExpression`, `AwaitExpression`), when
+   * the hit must resolve to that very node: `this.responseText` and its `this`
+   * start at the same column, and "nearest column" alone cannot tell them apart.
+   */
+  nodeType?: string;
 }
 
 /** One hop in a source→sink data-flow path. */
@@ -76,6 +82,8 @@ export interface TaintPathNode {
    * and on hops whose incoming edge is Jelly's own.
    */
   technique?: BridgeTechnique;
+  /** What the modelled hop is, in words, when the technique carries a detail (the storage key and both sites). */
+  note?: string;
 }
 
 /**
@@ -127,12 +135,28 @@ export interface TaintFindingInfo {
    */
   path?: TaintPathNode[];
   reason: string;
+  /**
+   * `'stored'`: the sink is reached ONLY from stored data (localStorage /
+   * sessionStorage, opt-in `storageSources`) — second-order input whose attacker
+   * control depends on who could write the store. Such a finding is NOT confirmed
+   * (`confirmed.ts#isConfirmed`). Absent for every other result.
+   */
+  trust?: 'stored';
+  /**
+   * ADDITIVE, review level: sinks of this finding that only STORED data reaches
+   * (localStorage / sessionStorage), when ordinary sources already reach others.
+   * Every other field is exactly what it is without the stored tier; these sinks
+   * are never part of `sinks`, never confirm anything and count toward no exit code.
+   */
+  reviewSinks?: TaintSinkHit[];
+  /** The stored sources behind `reviewSinks`. */
+  reviewSources?: string[];
 }
 
 /** Result of a taint analysis pass over an app. */
 /** A reaching built-in RN sink class → its synthetic-finding info. */
 export interface RnSinkFinding {
-  kind: 'webview-inject' | 'open-url';
+  kind: 'webview-inject' | 'open-url' | 'web-navigation';
   info: TaintFindingInfo;
 }
 
@@ -268,6 +292,13 @@ export interface EndpointRef {
   col: number;
   /** Identifier name, when the endpoint is a named binding/read (resolved by name). */
   name?: string;
+  /**
+   * The endpoint's AST node type (`CallExpression`, `MemberExpression`, …), a
+   * tie-breaker for the location fallback: a call, its member callee and its
+   * base identifier all START at the same column, and "nearest column" alone
+   * picks whichever Jelly listed first.
+   */
+  nodeType?: string;
 }
 
 /**
@@ -323,6 +354,74 @@ export type BridgeTechnique =
    * reviewable, a missed one is invisible.
    */
   | 'element-to-container'
+  /**
+   * `doc.createComment(x)` / `createTextNode(x)` / `createElement(x)` — a DOM
+   * node factory whose RESULT carries its argument. Jelly has no DOM model (and
+   * a userland DOM such as xmldom buries the value in a linked list), so the
+   * created node would otherwise carry none of the text it was made from; with
+   * the DOM mutators in `element-to-container` (`appendChild`, `setAttribute`)
+   * the value then reaches the document a serializer or sanitizer receives.
+   */
+  | 'dom-node-factory'
+  /**
+   * `new X(x)` — the constructed INSTANCE carries its arguments. Jelly stores a
+   * constructor argument in the fields the constructor writes (`this.n = x`),
+   * never in the instance variable itself, so a sink that receives the whole
+   * object (`e.modInverse(n)` with `n = new BigInteger(parsed.n)`) saw no flow.
+   * Coarse on purpose, like `element-to-container`: the object is tainted,
+   * whichever field holds the value. `new URL(x)` keeps its own `url-ctor`.
+   */
+  | 'new-instance'
+  /**
+   * `parsed.e`, `parsed['e']`, `parsed.a.b` or `const { e } = parsed` where
+   * `parsed` is bound to `JSON.parse(…)`: the read inherits the parse result's
+   * taint. Jelly's JSON.parse model yields no object token, so a property read
+   * off the result has nothing to flow from, and the taint ends at the binding.
+   * Scoped to JSON.parse bindings (a parsed document is user data in every field);
+   * NOT a general "property read of a tainted object" rule.
+   */
+  | 'parse-result-member'
+  /**
+   * `const [a, b] = x.split('.')` / `const { k } = v`: a destructuring declarator
+   * copies part of its initialiser into each leaf binding. Jelly destructures
+   * from array/object TOKENS; a bridged, token-less value (a string method's
+   * result) leaves the bindings clean. A copy, so no precision is traded beyond
+   * "the whole initialiser is tainted" — the same coarseness as the container rules.
+   */
+  | 'destructure'
+  /**
+   * `recv.map(cb)` / `flatMap` / `reduce`: the result holds what the callback
+   * RETURNS, which the receiver never held when the callback transforms the
+   * element (`map(pem => certificateFromPem(pem))`). The callback's return
+   * expressions are bridged into the call result; the receiver→result half is
+   * the chain-walk bridge's.
+   */
+  | 'array-callback-result'
+  /**
+   * `host.childNodes`, `el.innerHTML`, `node.textContent` read off a tainted
+   * node: the content is what was written into the element. The read half of
+   * the DOM mutators in `element-to-container`; a fixed list of DOM-only
+   * property names, never a general "property read of a tainted object".
+   */
+  | 'dom-content-read'
+  /**
+   * `localStorage.setItem('k', v)` … `localStorage.getItem('k')` — the same
+   * LITERAL key in the same store (localStorage and sessionStorage apart), anywhere
+   * in the app. The browser hands the stored string back, so the written value
+   * flows to the read. A computed key, or a read with no matching write, gets no
+   * edge (the read then stays a stored-tier source only).
+   */
+  | 'storage-key'
+  /**
+   * `arr.map((el) => …)` / `forEach` / `filter` / `reduce((acc, el) => …)` — the
+   * callback's ELEMENT parameter carries the receiver's taint. Jelly leaves the
+   * array methods unmodelled (the receiver→RESULT half is `passthrough-chain`),
+   * so a value consumed INSIDE the callback (`line.split(',').map((cell) =>
+   * trim(cell))`) was unreachable.
+   */
+  | 'array-callback-element'
+  /** `for (const x of xs)` — the loop variable is an element of the iterated value. */
+  | 'for-of-element'
   /**
    * `{ url: x }` — a tainted PROPERTY VALUE taints the object VARIABLE.
    *
@@ -431,6 +530,15 @@ export const BRIDGE_FAMILY: Record<BridgeTechnique, 'string-method' | 'react-sta
   'plus-assign': 'string-method',
   spread: 'string-method',
   'element-to-container': 'string-method',
+  'dom-node-factory': 'string-method',
+  'new-instance': 'string-method',
+  'parse-result-member': 'string-method',
+  destructure: 'string-method',
+  'array-callback-result': 'string-method',
+  'dom-content-read': 'string-method',
+  'storage-key': 'string-method',
+  'array-callback-element': 'string-method',
+  'for-of-element': 'string-method',
   'property-to-object': 'string-method',
   'property-assign-to-object': 'string-method',
   'react-state': 'react-state',
@@ -454,6 +562,8 @@ export interface BridgeRequest {
   to: EndpointRef;
   /** The construct this edge stands in for — see {@link BridgeTechnique}. */
   kind: BridgeTechnique;
+  /** One sentence shown on the hop this edge produces (`stored under 'ref' at a.js:3, read at b.js:9`). */
+  note?: string;
 }
 
 /** The source span of an AST node, as Jelly renders an allocation site. */
@@ -503,6 +613,11 @@ export interface TaintRunInput {
   advisories: TaintAdvisoryInput[];
   /** Opt-in: treat network responses (fetch/axios) as user-input sources. */
   networkSources?: boolean;
+  /** Opt-in: report user input reaching a web NAVIGATION sink (MARABOU-DOM-NAVIGATION). Off by default. */
+  navigationSinks?: boolean;
+  storageSources?: boolean;
+  /** Script-context pass: also detect argv / env / file-read / stdin sources (`script-sources.ts`). */
+  scriptSources?: boolean;
   /** Source taxonomy to apply: `react-native` (default) or `web`. */
   platform?: 'react-native' | 'web';
   /**

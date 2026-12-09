@@ -3,6 +3,7 @@ import type {
   CodeSpan,
   DefinitionNodePayload,
   DependencyFlowLayer,
+  DependencyNodePayload,
   EnrichedFlowGraph,
   FlowSpan,
   FlowEdge,
@@ -361,16 +362,107 @@ export function filterConflict(
 // Definition layer: nodes are definitions, edges are labelled transformations
 // ---------------------------------------------------------------------------
 
+/** One colour scheme shape for every layer's boxes. */
+export interface KindMeta {
+  label: string;
+  accent: string;
+  tint: string;
+  hint: string;
+}
+
+/**
+ * What a CALL-graph box is, for its colour: the entry point the framework
+ * starts from, the vulnerable function the spec matched, a function of the
+ * app's own code, a function inside a dependency, or a file's top level.
+ * Target beats entry (a vulnerable entry is first of all vulnerable), and both
+ * beat the app/dependency split, which is the default distinction.
+ */
+export type CallNodeKind = 'entry' | 'target' | 'app' | 'dependency' | 'module';
+
+export const CALL_KIND_META: Record<CallNodeKind, KindMeta> = {
+  entry: { label: 'entry point', accent: '#16a34a', tint: '#e8f7ee', hint: 'where the framework starts the app' },
+  target: { label: 'vulnerable function', accent: '#e5484d', tint: '#ffebec', hint: 'the function the spec matched — the vulnerable API is called here' },
+  app: { label: 'app function', accent: '#3b82f6', tint: '#eaf2ff', hint: "a function in the app's own code" },
+  dependency: { label: 'dependency', accent: '#d97706', tint: '#fff4e0', hint: 'a function inside a dependency package' },
+  module: { label: 'module top level', accent: '#6b7280', tint: '#f1f3f6', hint: "a file's top-level code, run when it is imported" },
+};
+
+export function callNodeKind(n: FlowNode<CallNodePayload>): CallNodeKind {
+  if (n.roles.some((r) => r.kind === 'target')) return 'target';
+  if (n.roles.some((r) => r.kind === 'entry')) return 'entry';
+  if (n.payload.name === '<module>') return 'module';
+  return n.payload.inApp ? 'app' : 'dependency';
+}
+
+/**
+ * A call box in parts: WHERE (`file:line`), the FUNCTION (its signature — what
+ * the reader follows along a chain of calls), and a detail: the package for a
+ * dependency, the exact extent otherwise.
+ */
+export function callNodeParts(n: FlowNode<CallNodePayload>): { where: string; title: string; detail?: string; kind: CallNodeKind } {
+  const p = n.payload;
+  const id = p.identity;
+  const base = id.file.split('/').pop() ?? id.file;
+  const where = `${base}:${id.line >= 0 ? id.line : '?'}`;
+  const kind = callNodeKind(n);
+  const title = p.name ? callNodeSignature(p) : callNodeName(p);
+  const detail = kind === 'dependency' || kind === 'module' && !p.inApp ? `${id.package}${p.span ? ` · ${spanText(p.span)}` : ''}` : p.span ? spanText(p.span) : undefined;
+  return { where, title, kind, ...(detail ? { detail } : {}) };
+}
+
+/** A dependency-graph box: the file, then whose it is (`app` or `pkg@version`). */
+export function dependencyNodeParts(p: DependencyNodePayload): { where: string; title: string; detail?: string; kind: CallNodeKind } {
+  return p.inApp
+    ? { where: 'app', title: p.file, kind: 'app' }
+    : { where: `${p.package}@${p.version}`, title: p.file, kind: 'dependency' };
+}
+
+/**
+ * The reader's own HIDE set, applied last: a hidden node takes its edges with
+ * it, a hidden edge goes alone. Presentation only — the analysis, the path and
+ * the step numbers are untouched, and the set lives in the page, not the data.
+ */
+export function applyHidden<N extends FlowNode<unknown>>(
+  nodes: N[],
+  edges: FlowEdge[],
+  hidden: ReadonlySet<string>,
+): { nodes: N[]; edges: FlowEdge[] } {
+  if (hidden.size === 0) return { nodes, edges };
+  const keptNodes = nodes.filter((n) => !hidden.has(n.id));
+  const keep = new Set(keptNodes.map((n) => n.id));
+  return {
+    nodes: keptNodes,
+    edges: edges.filter((e) => !hidden.has(e.id) && keep.has(e.from) && keep.has(e.to)),
+  };
+}
+
+/** A short name for an element in a list (the hidden list): the datum, the function, the file, or the operation. */
+export function elementTitle(el: FlowNode<unknown> | FlowEdge, byId: ReadonlyMap<string, FlowNode<unknown>>): string {
+  if ('from' in el) {
+    const op = el.transform?.label ?? primaryTechnique(el)?.split(':').pop() ?? 'edge';
+    const a = byId.get(el.from);
+    const b = byId.get(el.to);
+    return `${a ? elementTitle(a, byId) : el.from} → ${b ? elementTitle(b, byId) : el.to} (${op})`;
+  }
+  switch (el.layer) {
+    case 'definition':
+      return definitionNodeParts(el.payload as DefinitionNodePayload).title;
+    case 'call':
+      return (el.payload as CallNodePayload | undefined)?.identity ? callNodeParts(el as FlowNode<CallNodePayload>).title : el.id;
+    case 'dependency':
+      return (el.payload as DependencyNodePayload).file;
+    default:
+      return (el.payload as { label?: string }).label ?? el.id;
+  }
+}
+
 /**
  * Each definition kind has its own colour, so a reader tells a parameter from
  * a reassigned binding or the value handed to the sink at a glance, before
  * reading any text. Tints are light enough for the box text to stay black;
  * the `accent` is the kind's saturated colour for the left bar and the legend.
  */
-export const DEFINITION_KIND_META: Record<
-  DefinitionNodePayload['kind'],
-  { label: string; accent: string; tint: string; hint: string }
-> = {
+export const DEFINITION_KIND_META: Record<DefinitionNodePayload['kind'], KindMeta> = {
   binding: { label: 'binding', accent: '#3b82f6', tint: '#eaf2ff', hint: 'a variable receives a value (y#2 = its second definition)' },
   param: { label: 'parameter', accent: '#8b5cf6', tint: '#f1ecff', hint: 'a function parameter, bound at the call' },
   'call-result': { label: 'call result', accent: '#d97706', tint: '#fff4e0', hint: 'the value a call returns, used before it is bound' },
@@ -472,6 +564,25 @@ export function definitionSpan(p: DefinitionNodePayload): CodeSpan | undefined {
   return s.endLine >= s.startLine && s.endCol >= 1
     ? { line: s.startLine, col: s.startCol, endLine: s.endLine, endCol: s.endCol }
     : { line: s.startLine, col: s.startCol };
+}
+
+/**
+ * Step numbers belong to a TRACE, not to an edge: an edge is shared by every
+ * trace through it, so `DefinitionTrace.steps` (edge id → step) is what the
+ * server sends for the displayed finding. This projects those numbers onto
+ * `transform.seq` of COPIES of the edges — the field the label, the card and
+ * `orderedLayout` read — and strips any number from an edge the trace does not
+ * cover. Without `steps` (a graph persisted before numbering moved onto traces)
+ * the edges are returned untouched, with whatever the builder wrote then.
+ */
+export function applyTraceSteps(edges: FlowEdge[], steps?: Record<string, number>): FlowEdge[] {
+  if (!steps) return edges;
+  return edges.map((e) => {
+    if (!e.transform) return e;
+    const n = steps[e.id];
+    const { seq: _stale, ...rest } = e.transform;
+    return { ...e, transform: n !== undefined ? { ...rest, seq: n } : rest };
+  });
 }
 
 export function transformEdgeLabel(e: FlowEdge): { call: string; where: string } | undefined {

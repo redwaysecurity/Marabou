@@ -17,6 +17,8 @@ export {
   devOnlyReport,
   isFunctionLevel,
   analysisScopePackages,
+  analysisScope,
+  configNamedPackages,
   packageScope,
   packageScopeByName,
   prodPathPackages,

@@ -40,7 +40,7 @@ function mkGraph(code: string, anchors: Anchor[]): { graph: FlowGraph; dir: stri
   mkdirSync(path.join(dir, 'src'));
   const file = path.join(dir, 'src', 'app.ts');
   writeFileSync(file, code);
-  const ast = parse(code, { sourceType: 'module', plugins: ['typescript'] });
+  const ast = parse(code, { sourceType: 'module', plugins: ['typescript', 'jsx'] });
   const idents: NodePath[] = [];
   const all: NodePath[] = [];
   traverse(ast, {
@@ -99,22 +99,27 @@ function nodeName(layer: DefinitionFlowLayer, id: string): string {
   return `${nm}@${p.site.startLine}`;
 }
 
+/** The step number of `e` along trace `i` — the TRACE's, never the edge's. */
+function stepNo(layer: DefinitionFlowLayer, e: FlowEdge, i = 0): number | undefined {
+  return layer.traces[i]!.steps?.[e.id];
+}
+
 /** The trace's edges in step order, rendered `from --op:label--> to`. */
 function steps(layer: DefinitionFlowLayer, i = 0): string[] {
   const t = layer.traces[i]!;
   const es = t.edgeIds
     .map((id) => layer.edges.find((e) => e.id === id)!)
-    .sort((a, b) => (a.transform!.seq ?? 0) - (b.transform!.seq ?? 0) || a.from.localeCompare(b.from));
+    .sort((a, b) => (stepNo(layer, a, i) ?? 0) - (stepNo(layer, b, i) ?? 0) || a.from.localeCompare(b.from));
   return es.map(
     (e) =>
-      `${e.transform!.seq} ${nodeName(layer, e.from)} --${e.transform!.op}:${e.transform!.label}${e.transform!.merged ? ' MERGED' : ''}--> ${nodeName(layer, e.to)}`,
+      `${stepNo(layer, e, i)} ${nodeName(layer, e.from)} --${e.transform!.op}:${e.transform!.label}${e.transform!.merged ? ' MERGED' : ''}--> ${nodeName(layer, e.to)}`,
   );
 }
 
-function build(code: string, anchors: Anchor[], chain: number[], sinkLine: number) {
+function build(code: string, anchors: Anchor[], chain: number[], sinkLine: number, sinkArg?: { line: number; col: number; name?: string }) {
   const { graph, dir } = mkGraph(code, anchors);
   const techniques = {};
-  const layer = buildDefinitionLayer(graph, [{ advisoryId: 'A', sink: { file: 'src/app.ts', line: sinkLine }, vars: chain }], dir, techniques, {
+  const layer = buildDefinitionLayer(graph, [{ advisoryId: 'A', sink: { file: 'src/app.ts', line: sinkLine, ...(sinkArg ? { arg: sinkArg } : {}) }, vars: chain }], dir, techniques, {
     backend: 'dataflow',
     sourceVars: [{ index: 0, taxonomy: 'test', label: 'input' }],
   });
@@ -130,7 +135,7 @@ describe('definition layer — the six programs of the brief', () => {
     expect(steps(layer)).toEqual(['1 x@1 --assign:pass-through--> y@3', '2 y@3 --assign:pass-through--> sink-arg@4']);
     // Handing the value to the call does not change it: the step is a pass-through
     // whose ROLE says where it goes, and the node is still `y`.
-    const into = layer.edges.find((e) => on(e).seq === 2)!;
+    const into = layer.edges.find((e) => stepNo(layer, e) === 2)!;
     expect(on(into).role).toBe('arg #0 of sink(·)');
     const param = layer.edges.find((e) => on(e).op === 'param');
     expect(param).toBeUndefined();
@@ -173,7 +178,7 @@ describe('definition layer — the six programs of the brief', () => {
     expect(on(a!).opId).toBe(on(b!).opId);
     // The sibling operand is drawn (history), shares the step number, but is not on the path.
     const fromY = plus.find((e) => nodeName(layer, e.from).startsWith('y@'))!;
-    expect(on(fromY).seq).toBe(1);
+    expect(stepNo(layer, fromY)).toBe(1);
     expect(fromY.onPath).toBeUndefined();
     expect(on(fromY).label).toBe('x + ·');
     expect(on(fromY).role).toBe('right');
@@ -275,7 +280,8 @@ describe('definition layer — rules', () => {
     const de = layer.edges.find((e) => on(e).op === 'destructure')!;
     expect(de).toBeDefined();
     expect(on(de).label).toBe('{ url } = ·');
-    expect(on(de).seq).toBeUndefined();
+    expect(stepNo(layer, de)).toBeUndefined();
+    expect(on(de).seq).toBeUndefined(); // the builder writes no number onto an edge
     expect(nodeName(layer, de.to)).toBe('url@5');
   });
 
@@ -380,10 +386,348 @@ describe('definition layer — rules', () => {
     }
   });
 
+  it('step numbers belong to the trace: two traces over one sink each number their own edges 1..n', () => {
+    const code = [
+      'declare const x: string;',
+      'declare const c: boolean;',
+      'declare function sink(v: unknown): void;',
+      'function load(p: string) { sink(p); }',
+      'let y = x;',
+      'if (c) { y = y + "a"; }',
+      'load(y);',
+      'const z = x;',
+      'load(z);',
+      '',
+    ].join('\n');
+    const { graph, dir } = mkGraph(code, [{ name: 'x' }, { name: 'y' }, { name: 'p' }, { name: 'z' }]);
+    const A = { advisoryId: 'A', sink: { file: 'src/app.ts', line: 4 }, vars: [0, 1, 2] };
+    const B = { advisoryId: 'B', sink: { file: 'src/app.ts', line: 4 }, vars: [0, 3, 2] };
+    const alone = buildDefinitionLayer(graph, [A], dir, {});
+    const both = buildDefinitionLayer(graph, [A, B], dir, {});
+    const [tA, tB] = both.traces;
+    // Edges are shared (one object per edge id) — `p → sink-arg` is on both traces.
+    const shared = tA!.edgeIds.filter((id) => tB!.edgeIds.includes(id));
+    expect(shared.length).toBeGreaterThan(0);
+    for (const t of both.traces) {
+      // Contiguous 1..n over the trace's own edges (one number per operation).
+      const nums = [...new Set(t.edgeIds.map((id) => t.steps![id]))].sort((a, b) => a! - b!);
+      expect(nums[0]).toBe(1);
+      expect(nums).toEqual(nums.map((_, i) => i + 1));
+      // Every edge of the trace is numbered; no edge carries a number itself.
+      expect(t.edgeIds.every((id) => t.steps![id] !== undefined)).toBe(true);
+    }
+    expect(both.edges.every((e) => e.transform?.seq === undefined)).toBe(true);
+    // Building B did not renumber A.
+    expect(tA!.steps).toEqual(alone.traces[0]!.steps);
+    // An edge exclusive to A (`y#1 → y#2`) has no number in B's view, and vice versa.
+    const onlyA = tA!.edgeIds.filter((id) => !tB!.edgeIds.includes(id));
+    const onlyB = tB!.edgeIds.filter((id) => !tA!.edgeIds.includes(id));
+    expect(onlyA.length).toBeGreaterThan(0);
+    expect(onlyB.length).toBeGreaterThan(0);
+    for (const id of onlyA) expect(tB!.steps![id], id).toBeUndefined();
+    for (const id of onlyB) expect(tA!.steps![id], id).toBeUndefined();
+    // The shared last step is the LAST of each trace, whatever its number there.
+    for (const t of both.traces) {
+      const max = Math.max(...t.edgeIds.map((id) => t.steps![id]!));
+      for (const id of shared) expect(t.steps![id]).toBe(max);
+    }
+  });
+
+  it('a sink variable unified with another (a Jelly representative) is anchored where the SINK reads it', () => {
+    const code = [
+      'declare const x: string;',
+      'declare function sink(v: unknown): void;',
+      'function inner(v: string) { sink(v); }',
+      'function outer(w: string) { inner(w); }',
+      'outer(x);',
+      '',
+    ].join('\n');
+    const { graph, dir } = mkGraph(code, [{ name: 'x' }, { name: 'w' }, { name: 'v' }]);
+    // `v` and `w` always hold the same value: Jelly unifies them under `w`.
+    const vars = graph.allVars;
+    graph.rep = (v: any) => (v === vars[2] ? vars[1] : v);
+    // The engine ends the chain at the sink's OWN variable (index 2), whose representative is 1.
+    const layer = buildDefinitionLayer(graph, [{ advisoryId: 'A', sink: { file: 'src/app.ts', line: 3 }, vars: [0, 1, 2] }], dir, {}, {
+      sinkVars: [{ index: 1, origin: 'spec-match', label: 'sink()' }],
+    });
+    const t = layer.traces[0]!;
+    const last = t.edgeIds.map((id) => layer.edges.find((e) => e.id === id)!).sort((a, b) => t.steps![a.id]! - t.steps![b.id]!).at(-1)!;
+    expect(nodeName(layer, last.to)).toBe('sink-arg@3');
+    expect(nodeName(layer, last.from)).toBe('v@3'); // not `w` — where the sink reads it
+    const sinkNode = layer.nodes.find((n) => n.id === last.to)!;
+    expect(sinkNode.roles.some((r) => r.kind === 'sink' && r.label === 'sink()')).toBe(true); // looked up through the representative
+    expect(layer.nodes.some((n) => n.payload.kind === 'unlocated')).toBe(false);
+  });
+
+  it('a compound sink argument that IS the last hop is one node, not an expression plus a copy', () => {
+    const code = [
+      'declare const term: string;',
+      'declare function get(url: string, cfg: unknown): void;',
+      "get('/search', { params: { q: term } });",
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'term' }, { text: '{ q: term }' }, { text: '{ params: { q: term } }' }], [0, 1, 2], 3);
+    const sinks = layer.nodes.filter((n) => n.payload.kind === 'sink-arg');
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0]!.payload.site.text).toBe('{ params: { q: term } }');
+    expect(sinks[0]!.roles.some((r) => r.kind === 'sink')).toBe(true);
+    // One node per span: nothing else occupies the outer literal's span.
+    const same = layer.nodes.filter((n) => n.payload.site.startCol === sinks[0]!.payload.site.startCol && n.payload.site.startLine === 3);
+    expect(same).toHaveLength(1);
+    expect(layer.edges.some((e) => on(e).op === 'flow')).toBe(false);
+    expect(steps(layer)).toEqual(['1 term@1 --property:{ q: · }--> expression@3', '2 expression@3 --property:{ params: · }--> sink-arg@3']);
+  });
+
+  it('a sink argument that is itself a call: the trace ends at the OUTER call’s argument, through the inner call', () => {
+    const code = [
+      'declare const x: string;',
+      'declare function sink(v: unknown): void;',
+      'function resolve(candidate: string) { return candidate; }',
+      'sink(resolve(x));',
+      '',
+    ].join('\n');
+    // The engine's path went through `resolve`: x → candidate → (return) → the call `resolve(x)`.
+    const { layer } = build(code, [{ name: 'x' }, { name: 'candidate' }, { text: 'resolve(x)' }], [0, 1, 2], 4);
+    expect(steps(layer)).toEqual([
+      '1 x@1 --param:parameter binding--> candidate@3',
+      '2 candidate@3 --return:return from resolve(…)--> sink-arg@4',
+    ]);
+    // Not `x` handed to resolve: that would be a second, disconnected ending.
+    const sinks = layer.nodes.filter((n) => n.payload.kind === 'sink-arg');
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0]!.payload.site.text).toBe('resolve(x)');
+  });
+
+  it('a receiver-only sink (`child.normalize()`) ends the trace at the receiver, named as such', () => {
+    const code = [
+      'declare const input: { normalize(): void };',
+      'const child = input;',
+      'child.normalize();',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'input' }, { name: 'child' }], [0, 1], 3);
+    const sinks = layer.nodes.filter((n) => n.payload.kind === 'sink-arg');
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0]!.payload.site.text).toBe('child.normalize()');
+    expect(steps(layer)).toEqual(['1 input@1 --assign:pass-through--> child@2', '2 child@2 --assign:pass-through--> sink-arg@3']);
+    const last = layer.edges.find((e) => e.to === sinks[0]!.id)!;
+    expect(on(last).role).toBe('receiver of child.normalize()');
+  });
+
+  it('a bare identifier hop handed to an inner call still ends at that inner call', () => {
+    // The chain ends at `v` (the engine did NOT go through g): the innermost call taking `v` is right.
+    const code = [
+      'declare const v: string;',
+      'declare function g(a: string): string;',
+      'declare function sink(s: string): void;',
+      'sink(g(v));',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'v' }], [0], 4);
+    const sinks = layer.nodes.filter((n) => n.payload.kind === 'sink-arg');
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0]!.payload.name).toBe('v');
+    expect(layer.edges.find((e) => e.to === sinks[0]!.id)!.transform!.role).toBe('arg #0 of g(·)');
+  });
+
+  it('a property-assignment sink (`el.innerHTML = x`) ends the trace at the assigned value', () => {
+    const code = [
+      'declare const draft: string;',
+      'declare const host: { innerHTML: string };',
+      'host.innerHTML = draft;',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'draft' }], [0], 3);
+    expect(steps(layer)).toEqual(['1 draft@1 --assign:pass-through--> sink-arg@3']);
+    const sink = layer.nodes.find((n) => n.payload.kind === 'sink-arg')!;
+    expect(sink.payload.name).toBe('draft');
+    expect(sink.roles.some((r) => r.kind === 'sink')).toBe(true);
+    expect(layer.edges.find((e) => e.to === sink.id)!.transform!.role).toBe('assigned to host.innerHTML');
+  });
+
+  it('a JSX `dangerouslySetInnerHTML={{ __html: x }}` sink ends the trace at the __html value', () => {
+    const code = [
+      'declare const html: string;',
+      'export function Preview() {',
+      '  return <div dangerouslySetInnerHTML={{ __html: html }} />;',
+      '}',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'html' }], [0], 3);
+    const sink = layer.nodes.find((n) => n.payload.kind === 'sink-arg')!;
+    expect(sink).toBeDefined();
+    expect(sink.payload.name).toBe('html');
+    expect(sink.payload.site.startLine).toBe(3);
+    expect(layer.edges.find((e) => e.to === sink.id)!.transform!.role).toBe('dangerouslySetInnerHTML __html');
+  });
+
+  it('a `for…of` iteration variable is an element step on the iterated collection, not a loop-shaped node', () => {
+    const code = [
+      'declare const dom: string[];',
+      'declare function sink(v: unknown): void;',
+      'for (const c of dom) {',
+      '  sink(c);',
+      '}',
+      '',
+    ].join('\n');
+    // Jelly's variable for the statement (the element) sits between `dom` and `c`.
+    const { layer } = build(code, [{ name: 'dom' }, { text: 'for (const c of dom) {\n  sink(c);\n}', type: 'ForOfStatement' }, { name: 'c' }], [0, 1, 2], 4);
+    expect(steps(layer)).toEqual(['1 dom@1 --element:for (… of ·)--> c@3', '2 c@3 --assign:pass-through--> sink-arg@4']);
+    // No EXPRESSION node stands for the loop (the `c` definition's own text is its loop head, as for any declarator).
+    expect(layer.nodes.some((n) => n.payload.kind === 'expression' && (n.payload.site.text ?? '').startsWith('for ('))).toBe(false);
+    expect(layer.edges.some((e) => on(e).op === 'flow')).toBe(false);
+  });
+
+  it('a sink anchored on a variable Jelly unified with the argument’s binding ends at the recorded argument, with the unification named', () => {
+    const code = [
+      'declare const x: string;',
+      'declare function sink(v: unknown): void;',
+      'function createError(value: string) { return value; }',
+      'function match(value: string) { sink(value); }',
+      'match(x); createError(x);',
+      '',
+    ].join('\n');
+    // The engine's chain ends at createError's `value` (line 3) — the representative
+    // of a set that also holds match's `value` — while the sink reads line 4's.
+    const col = code.split('\n')[3]!.indexOf('sink(value)') + 'sink('.length + 1;
+    const { layer } = build(code, [{ name: 'x' }, { name: 'value' }], [0, 1], 4, { line: 4, col, name: 'value' });
+    expect(steps(layer)).toEqual([
+      '1 x@1 --param:parameter binding--> value@3',
+      '2 value@3 --flow:same value, unified by Jelly--> sink-arg@4',
+    ]);
+    const sink = layer.nodes.find((n) => n.payload.kind === 'sink-arg')!;
+    expect(sink.payload.name).toBe('value');
+    expect(sink.payload.site.startLine).toBe(4);
+    expect(sink.roles.some((r) => r.kind === 'sink')).toBe(true);
+    expect(layer.edges.find((e) => e.to === sink.id)!.transform!.role).toBe('arg #0 of sink(·)');
+  });
+
+  it('an unexplained Jelly edge into a field read names the field', () => {
+    // A value stored by a constructor (`this.data = d`) and read by a method: Jelly
+    // carries it through the object's property variable; the text cannot pair the
+    // two, but the destination reads `this.data` and the label says so.
+    const code = [
+      'declare const input: string;',
+      'declare function sink(v: unknown): void;',
+      'class Buf {',
+      '  data: string;',
+      '  constructor(d: string) { this.data = d; }',
+      '  head(count?: number) { return typeof count === "undefined" ? this.data.slice(0) : this.data.slice(0, count); }',
+      '}',
+      'const b = new Buf(input);',
+      'sink(b.head());',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'd' }, { text: 'typeof count === "undefined" ? this.data.slice(0) : this.data.slice(0, count)' }], [0, 1], 9);
+    const flow = layer.edges.find((e) => on(e).op === 'flow')!;
+    expect(flow).toBeDefined();
+    expect(on(flow).label).toBe('value flow (Jelly) into a read of this.data');
+    expect(on(flow).role).toBe('field');
+  });
+
   it('is empty WITH a reason when nothing reached a sink', () => {
     const { graph, dir } = mkGraph('const a = 1;\n', []);
     const layer = buildDefinitionLayer(graph, [], dir, {});
     expect(layer.nodes).toEqual([]);
     expect(layer.omittedReason).toBe('no-taint-run');
+  });
+});
+
+
+describe('reaching definitions — evaluation order inside a statement, bare declarations', () => {
+  it('the Babel `?.` lowering: the assignment in the test reaches the read in the alternate, alone', () => {
+    const code = [
+      'declare function sink(v: unknown): void;',
+      'declare function wrap(f: () => void): void;',
+      'function getAll(request: { fromDate?: string }) {',
+      '  var _request$fromDate;',
+      '  wrap(function step() {',
+      "    const d = (_request$fromDate = request.fromDate) === null || _request$fromDate === void 0 ? void 0 : _request$fromDate.replace(/T.*/, '');",
+      '    sink(d);',
+      '  });',
+      '}',
+      '',
+    ].join('\n');
+    const { layer } = build(
+      code,
+      [{ name: '_request$fromDate' }, { text: "_request$fromDate.replace(/T.*/, '')" }, { name: 'd' }],
+      [0, 1, 2],
+      7,
+    );
+    const intoCall = layer.edges.filter((e) => nodeName(layer, e.to).startsWith('call-result@'));
+    // Not `#1` (the bare hoisted `var`, in the OUTER function): the assignment in
+    // the conditional's test completes before the alternate reads the binding.
+    expect(intoCall.map((e) => nodeName(layer, e.from))).toEqual(['_request$fromDate#2@6']);
+    expect(on(intoCall[0]!).merged).toBeUndefined();
+  });
+
+  it('a hoisted bare `var` in the outer function never joins the assignment that dominates the read', () => {
+    const code = [
+      'declare function sink(v: unknown): void;',
+      'declare function gen(f: () => void): void;',
+      'declare function mount(r: unknown): unknown;',
+      'function execute(request: unknown) {',
+      '  var mountedConfig;',
+      '  gen(function () {',
+      '    mountedConfig = mount(request);',
+      '    sink(mountedConfig);',
+      '  });',
+      '}',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'request' }, { name: 'mountedConfig' }], [0, 1], 8);
+    const intoSink = layer.edges.filter((e) => nodeName(layer, e.to).startsWith('sink-arg@'));
+    expect(intoSink.map((e) => nodeName(layer, e.from))).toEqual(['mountedConfig#2@7']);
+    expect(on(intoSink[0]!).merged).toBeUndefined();
+  });
+
+  it('a bare declaration still reaches a read that only a branch may have overwritten', () => {
+    const code = [
+      'declare const input: string;',
+      'declare const c: boolean;',
+      'declare function sink(v: unknown): void;',
+      'let y;',
+      'if (c) { y = input; }',
+      'sink(y);',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'input' }, { name: 'y' }], [0, 1], 6);
+    const intoSink = layer.edges.filter((e) => nodeName(layer, e.to).startsWith('sink-arg@'));
+    expect(intoSink.map((e) => nodeName(layer, e.from)).sort()).toEqual(['y#1@4', 'y#2@5']);
+    expect(intoSink.every((e) => on(e).merged)).toBe(true);
+  });
+
+  it('a definition after the read inside a loop holding both is still loop-carried', () => {
+    const code = [
+      'declare const input: string;',
+      'declare function sink(v: unknown): void;',
+      'let x = input;',
+      'for (let i = 0; i < 2; i++) {',
+      '  sink(x);',
+      '  x = x + "a";',
+      '}',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'input' }, { name: 'x' }], [0, 1], 5);
+    const intoSink = layer.edges.filter((e) => nodeName(layer, e.to).startsWith('sink-arg@'));
+    expect(intoSink.map((e) => nodeName(layer, e.from)).sort()).toEqual(['x#1@3', 'x#2@6']);
+    expect(intoSink.every((e) => on(e).merged)).toBe(true);
+  });
+
+  it('a comma sequence: the read sees the assignment evaluated just before it', () => {
+    const code = [
+      'declare const input: number;',
+      'declare function sink(v: unknown): void;',
+      'let a = input;',
+      'let b;',
+      'a = 1;',
+      'b = (a = 2, a);',
+      'sink(b);',
+      '',
+    ].join('\n');
+    const { layer } = build(code, [{ name: 'input' }, { name: 'a' }, { name: 'b' }], [0, 1, 2], 7);
+    const intoB = layer.edges.filter((e) => nodeName(layer, e.to) === 'b#2@6');
+    expect(intoB.map((e) => nodeName(layer, e.from))).toEqual(['a#3@6']);
+    expect(on(intoB[0]!).merged).toBeUndefined();
   });
 });

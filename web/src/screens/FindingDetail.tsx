@@ -30,10 +30,11 @@ import {
   type VexStatus,
 } from '../types';
 import { VERDICT_META } from '../verdict';
+import { EXPOSURE_META } from '../exposure';
 import { UNKNOWN_CAUSE_META, unknownBadge } from '../unknown';
 import { TAINT_META, endpointMarks, hopSpan, taintedNamesInFile, useLine } from '../taint';
 import { SINK_STATUS_META, SINK_STATUS_ORDER } from '../sink';
-import { CONFIRMED_META, isConfirmedFinding, initialCodeLocation } from '../confirmed';
+import { CONFIRMED_META, STORED_REVIEW_META, isConfirmedFinding, isReviewFinding, initialCodeLocation } from '../confirmed';
 import { VEX_META, VEX_ORDER } from '../vex';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -100,6 +101,13 @@ function approxDropFix(kind: ApproxDropReason | undefined): string {
 }
 
 /** Screen: inspect one finding (code + evidence) and record a VEX triage. */
+/** What each static proof of `not-reachable` established. */
+const PROVED_BY_LABEL: Record<'static-load' | 'api-absence' | 'binding-absence', string> = {
+  'static-load': 'static load closure — nothing the app runs can load the package',
+  'api-absence': 'API absence — the vulnerable member is named nowhere it could be called from',
+  'binding-absence': 'binding absence — no binding of the module is ever called or rendered',
+};
+
 export function FindingDetail() {
   const { id } = useParams<{ id: string }>();
   const [params] = useSearchParams();
@@ -562,6 +570,11 @@ export function FindingDetail() {
           </div>
         </div>
         <p className="reason-text">{reasonCleaned}</p>
+        {finding.provedBy && (
+          <p className="muted small" title="A static proof, not the absence of a traced path">
+            Proved by: <strong>{PROVED_BY_LABEL[finding.provedBy]}</strong>
+          </p>
+        )}
         {finding.verdict === 'unknown' && finding.unknownReason && (
           <div className="unknown-cause">
             <div className="unknown-cause-head">
@@ -576,6 +589,74 @@ export function FindingDetail() {
             <p className="unknown-cause-next">
               <strong>Next step:</strong> {finding.unknownReason.nextStep}
             </p>
+          </div>
+        )}
+        {finding.exposure && (
+          <div className="script-contexts">
+            <div className="unknown-cause-head">
+              <span className="unknown-cause-chip" style={{ background: EXPOSURE_META[finding.exposure.outcome].color, color: '#fff' }}>
+                {EXPOSURE_META[finding.exposure.outcome].label}
+              </span>
+              <span className="unknown-cause-why">is the feature this advisory needs enabled here? — does not change the verdict</span>
+            </div>
+            <p className="unknown-cause-blurb">{finding.exposure.reason}</p>
+            <ul className="small" style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+              {finding.exposure.features.map((ft) => (
+                <li key={ft.id}>
+                  <code>{ft.id}</code>: {ft.outcome}
+                  {ft.evidence[0] && (
+                    <span className="muted">
+                      {' '}— {ft.evidence[0].note}
+                      {ft.evidence[0].file ? ` (${ft.evidence[0].file}${ft.evidence[0].line ? `:${ft.evidence[0].line}` : ''})` : ''}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {finding.exposure.hostConditions && finding.exposure.hostConditions.length > 0 && (
+              <p className="muted small" style={{ margin: '6px 0 0' }}>
+                Depends on the deployment (not readable from the project): {finding.exposure.hostConditions.join(', ')}.
+              </p>
+            )}
+          </div>
+        )}
+        {finding.contexts && finding.contexts.length > 0 && (
+          <div className="script-contexts">
+            <div className="unknown-cause-head">
+              <span className="unknown-cause-chip">npm scripts</span>
+              <span className="unknown-cause-why">
+                separate from the app runtime — the verdict above covers only what the deployed app runs
+              </span>
+            </div>
+            <table className="script-contexts-table">
+              <tbody>
+                {finding.contexts.map((c) => (
+                  <tr key={`${c.context} ${c.command}`}>
+                    <td className="mono">{c.context.replace(/^script:/, '')}</td>
+                    <td>
+                      <span
+                        className="badge"
+                        style={{ background: VERDICT_META[c.verdict].color }}
+                        title={c.provedBy ? `proved by ${c.provedBy}` : (c.unknownReason?.nextStep ?? undefined)}
+                      >
+                        {VERDICT_META[c.verdict].label}
+                      </span>
+                    </td>
+                    <td className="small">
+                      <code>{c.command}</code> — {c.reason}
+                      {c.taint?.trust?.map((t) => (
+                        <div key={t} className="muted">Trust: {t}.</div>
+                      ))}
+                      {c.evidencePath && c.evidencePath.length > 0 && (
+                        <div className="muted mono">
+                          path: {c.evidencePath.map((s) => `${s.file}${s.line ? `:${s.line}` : ''}`).join(' → ')}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
         {showPatternChips && (
@@ -901,6 +982,18 @@ export function FindingDetail() {
                     </span>
                   )}
               </h4>
+              {isReviewFinding(finding) && (
+                <div className="small" style={{ marginBottom: 6, color: STORED_REVIEW_META.color }} title={STORED_REVIEW_META.title}>
+                  <strong>{STORED_REVIEW_META.label}</strong> — reached only from localStorage / sessionStorage; not counted as confirmed.
+                </div>
+              )}
+              {(finding.taint.reviewSinks?.length ?? 0) > 0 && (
+                <div className="small" style={{ marginBottom: 6, color: STORED_REVIEW_META.color }} title={STORED_REVIEW_META.title}>
+                  <strong>{STORED_REVIEW_META.label}</strong> — {finding.taint.reviewSinks!.length} further sink{finding.taint.reviewSinks!.length === 1 ? '' : 's'} only
+                  stored data reaches ({(finding.taint.reviewSources ?? []).join('; ')}):{' '}
+                  {finding.taint.reviewSinks!.map((s) => `${s.label || 'call'} @ ${s.file}:${s.line}`).join(', ')}. Not counted as confirmed.
+                </div>
+              )}
               {finding.taint.status === 'reaches' && taintSinks.length > 0 ? (
                 <>
                   {finding.taint.sources.length > 0 && (

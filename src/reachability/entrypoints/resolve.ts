@@ -7,7 +7,7 @@ import { canonicalPath, canonicalPaths } from '../../util/paths.js';
 // Cycle-safe: `workspace-source.ts` imports `resolveWithExtensions` from HERE, and
 // both sides only touch each other from inside functions (hoisted declarations), so
 // neither module observes a half-initialized binding at evaluation time.
-import { findWorkspaceRoot, resolveWorkspaceSourceEntry } from './workspace-source.js';
+import { findWorkspaceRoot, isWorkspacePackageDir, resolveWorkspaceSourceEntry } from './workspace-source.js';
 
 /**
  * Compute the closure of the app's OWN source files reachable from the entry
@@ -368,7 +368,22 @@ export async function resolveAppModuleClosure(
   // Only needed for the included-package descent, and only to bound the unbuilt
   // workspace fallback. Computed once (it is a walk up the filesystem) and skipped
   // entirely when no package descent was requested, so the default path is untouched.
-  const workspaceRoot = includePackages.length > 0 ? await findWorkspaceRoot(root) : undefined;
+  const workspaceRoot = await findWorkspaceRoot(root);
+  // A WORKSPACE MEMBER is the app's own code: it is written in this repository,
+  // linked (not installed) into node_modules, and versioned with the app. It is
+  // followed without being named — `--app-packages` stays for private packages
+  // that are INSTALLED (a micro-frontend's published `@acme/*`). The test is the
+  // link's REAL path: inside the workspace root and under no `node_modules`.
+  const memberCache = new Map<string, boolean>();
+  const isMember = async (pkg: string, fromFile: string): Promise<boolean> => {
+    if (!pkg || pkg.startsWith('.') || pkg.startsWith('/')) return false;
+    const hit = memberCache.get(pkg);
+    if (hit !== undefined) return hit;
+    const dir = await findLinkedPackageDir(pkg, fromFile);
+    const yes = dir !== undefined && (await isWorkspacePackageDir(dir, workspaceRoot));
+    memberCache.set(pkg, yes);
+    return yes;
+  };
   /**
    * Directories OUTSIDE the project that the closure is allowed into: the real
    * location of an included package that turned out to be a workspace member.
@@ -410,7 +425,7 @@ export async function resolveAppModuleClosure(
       // as private packages (micro-frontends) keep all their code — and therefore
       // all their taint sources and sinks — behind the dependency boundary; without
       // this the closure sees only the shell and the app looks to have no code.
-      if (!resolved && included(packageNameOf(spec))) {
+      if (!resolved && (included(packageNameOf(spec)) || (await isMember(packageNameOf(spec), file)))) {
         const hit = await resolvePackageFile(file, spec, workspaceRoot);
         resolved = hit?.file;
         // A workspace member resolves to its real directory outside the project;

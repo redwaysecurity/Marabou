@@ -61,11 +61,13 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
       // Independent of the Jelly scope above: these packages ARE the app, so the app
       // closure descends into them and the taint pass can see their sources/sinks.
       appPackages: params.appPackages,
+      ...(params.runtimeScripts?.length ? { runtimeScripts: params.runtimeScripts } : {}),
       entryPoints: params.entryPoints,
       jellyBin: params.jellyBin,
       timeoutSec: params.timeoutSec,
       ...(params.platform ? { platform: params.platform } : {}),
       maxIndirections: params.maxIndirections,
+      ...(params.scopeCap ? { scopeCap: params.scopeCap } : {}),
       contextLines: params.contextLines,
       approx: params.approx,
       approxTimeoutSec: params.approxTimeoutSec,
@@ -77,6 +79,9 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
       ...(params.flowGraph ? { flowGraph: true } : {}),
       ...(params.skipCallGraph ? { skipCallGraph: true } : {}),
       networkSources: params.networkSources,
+      ...(params.scriptSources ? { scriptSources: true } : {}),
+      ...(params.navigationSinks ? { navigationSinks: true } : {}),
+      ...(params.storageSources ? { storageSources: true } : {}),
       // Phase 1.2: reuse the orchestrator's once-per-scan app resolution instead
       // of re-walking the app graph here. The load-closure Set is rebuilt from the
       // IPC-friendly array.
@@ -106,6 +111,9 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
                               params.precomputed.loadClosure.frameworkRuntime,
                             ),
                           }
+                        : {}),
+                      ...(params.precomputed.loadClosure.frameworkRuntimeWhy
+                        ? { frameworkRuntimeWhy: params.precomputed.loadClosure.frameworkRuntimeWhy }
                         : {}),
                       ...(params.precomputed.loadClosure.apiUsage
                         ? { apiUsage: params.precomputed.loadClosure.apiUsage }

@@ -1,0 +1,12 @@
+- advisoryId: GHSA-2g4f-4pwh-qvx6
+  aliases: [CVE-2025-69873]
+  package: ajv
+  versionRange: "<6.14.0 || >=7.0.0-alpha.0 <8.18.0"
+  vulnerableSymbol: "ajv compile()/validate() — ReDoS when the $data option is enabled (CWE-1333)"
+  apiPattern:
+    - "call <ajv>().compile"
+    - "call <ajv>.default().compile"
+  # The compiled validator is the sink for the DATA; it is exported from one module
+  # and called from another (`returnedSinks` must cross the import).
+  returnedSinks:
+    - { factory: compile, arg: 0 }

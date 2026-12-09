@@ -33,7 +33,27 @@ export interface GraphNode {
   version: string | null;
   location: string;
   isRoot?: boolean;
+  /**
+   * A workspace member is installed as a LINK (`node_modules/@acme/lib` →
+   * `packages/lib`): Arborist puts the member's dependency edges on the link's
+   * `target`, and the link's own `edgesOut` is empty. Walking only `edgesOut`
+   * therefore stopped at every member and dropped all of its dependencies
+   * (corpus COV-monorepo-workspaces, 2026-12-07: lodash absent from the
+   * inventory of a project whose workspace library requires it).
+   */
+  isLink?: boolean;
+  target?: GraphNode | null;
   edgesOut: Map<string, { type: string; to: GraphNode | null }>;
+}
+
+/** A linked workspace member (the project's own package). */
+function isMember(n: GraphNode): boolean {
+  return n.isLink === true && !!n.target && n.target !== n;
+}
+
+/** The dependency edges of a node — a workspace link's are on its target. */
+function edgesOf(n: GraphNode): Map<string, { type: string; to: GraphNode | null }> {
+  return isMember(n) ? n.target!.edgesOut : n.edgesOut;
 }
 
 /** Stable id for a node within the graph. */
@@ -69,6 +89,12 @@ export function normalizeTree(root: GraphNode): NormalizedDependency[] {
     // we propagate scope from these seeds.
     if (edge.type === 'dev') devSeeds.push(to);
     else prodSeeds.push(to);
+  }
+  // A workspace member is the project's own code: its dependencies are DIRECT
+  // dependencies of the project, and its devDependencies are dev (the one place
+  // besides the root where an edge's dev type is meaningful).
+  for (const member of membersOf(root)) {
+    for (const edge of edgesOf(member).values()) if (edge.to) directIds.add(nodeId(edge.to));
   }
 
   // --- Scope: a node is `prod` if reachable from any prod seed; else `dev`. ---
@@ -131,11 +157,33 @@ function reachableFrom(seeds: GraphNode[]): Set<string> {
     const id = nodeId(n);
     if (visited.has(id)) continue;
     visited.add(id);
-    for (const edge of n.edgesOut.values()) {
+    const member = isMember(n);
+    for (const edge of edgesOf(n).values()) {
+      // A member's devDependencies do not make their targets prod.
+      if (member && edge.type === 'dev') continue;
       if (edge.to) queue.push(edge.to);
     }
   }
   return visited;
+}
+
+/** Every workspace member reachable from the root through member links. */
+function membersOf(root: GraphNode): GraphNode[] {
+  const out: GraphNode[] = [];
+  const seen = new Set<string>();
+  const queue: GraphNode[] = [root];
+  let head = 0;
+  while (head < queue.length) {
+    const n = queue[head++]!;
+    for (const edge of edgesOf(n).values()) {
+      const to = edge.to;
+      if (!to || !isMember(to) || seen.has(nodeId(to))) continue;
+      seen.add(nodeId(to));
+      out.push(to);
+      queue.push(to);
+    }
+  }
+  return out;
 }
 
 /**
@@ -158,7 +206,7 @@ function shortestPaths(root: GraphNode): {
   while (head < queue.length) {
     const n = queue[head++]!;
     const basePath = paths.get(nodeId(n))!;
-    for (const edge of n.edgesOut.values()) {
+    for (const edge of edgesOf(n).values()) {
       const to = edge.to;
       if (!to) continue;
       const id = nodeId(to);

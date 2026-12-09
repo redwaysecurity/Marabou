@@ -74,6 +74,8 @@ describe('shared value-flow export — temp directory lifecycle', () => {
         projectPath: fixture,
         specsPath: path.join(fixture, 'specs.yaml'),
         taint: true,
+        // The shared placement is what exports the artifact; per-package (the default) never does.
+        taintStrategy: 'shared',
         forkRunner: fakeFork,
       }),
     ).rejects.toThrow('taint pass blew up');

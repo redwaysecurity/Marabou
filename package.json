@@ -1,6 +1,6 @@
 {
   "name": "marabou",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Reachability-based SCA for React Native (Hermes) apps \u2014 Stage 1: dependency inventory + OSV cross-reference",
   "license": "MIT",
   "type": "module",

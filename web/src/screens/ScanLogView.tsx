@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { analysisLogDownloadUrl, getAnalysisLog, getAnalysisLogRaw } from '../api';
-import type { AnalysisLog, ScanLogDigestEntry, ScanLogLevel } from '../types';
+import { analysisLogDownloadUrl, getAnalysisContexts, getAnalysisLog, getAnalysisLogRaw } from '../api';
+import { ScriptContextsTable } from '../components/ScriptContextsTable';
+import type { AnalysisContexts, AnalysisLog, ScanLogDigestEntry, ScanLogLevel } from '../types';
 import {
   LEVEL_META,
   LEVEL_ORDER,
@@ -26,6 +27,7 @@ export function ScanLogView() {
   const { id } = useParams<{ id: string }>();
   const [log, setLog] = useState<AnalysisLog | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [contexts, setContexts] = useState<AnalysisContexts | null>(null);
   const [view, setView] = useState<'digest' | 'raw'>('digest');
   const [raw, setRaw] = useState<string | null>(null);
   const [rawError, setRawError] = useState<string | null>(null);
@@ -41,6 +43,8 @@ export function ScanLogView() {
     getAnalysisLog(id)
       .then(setLog)
       .catch((e: Error) => setError(e.message));
+    // Best-effort: an analysis from before script contexts simply has none.
+    getAnalysisContexts(id).then(setContexts).catch(() => setContexts(null));
   }, [id]);
 
   // The raw text is the whole file, so it is fetched only when asked for.
@@ -91,6 +95,10 @@ export function ScanLogView() {
           </Link>
         </div>
       </div>
+
+      {contexts && contexts.contexts.length > 0 && (
+        <ScriptContextsTable contexts={contexts.contexts} projectId={log.projectId} />
+      )}
 
       {!log.available && (
         <div className="card">

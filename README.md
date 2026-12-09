@@ -27,11 +27,15 @@ persisted scans, per-package deep analysis, and triage (VEX status). See
 ## Quick start
 
 ```bash
-npm install && npm run build
-node dist/cli.js inventory /path/to/rn-app --summary
-# or, during dev:
-npx tsx src/cli.ts inventory /path/to/rn-app --summary
+npm install
+npx tsx src/cli.ts inventory /path/to/rn-app --summary   # runs the source directly — use this during development
+# packaged CLI (what `npm link` / the `marabou` binary run): rebuild it first, it is not kept in sync by edits
+npm run build && node dist/cli.js inventory /path/to/rn-app --summary
 ```
+
+`scripts/marabou.sh up` compiles `dist/` on every start, so a `marabou` binary installed from this checkout
+is as new as the server. Any other `node dist/cli.js` invocation after a `git pull` needs `npm run build`
+first; `npx tsx src/cli.ts` never does.
 
 See [SETUP.md](SETUP.md) for full setup, including Jelly (and why it does **not**
 need GraalVM for the mode Marabou uses).
@@ -111,15 +115,18 @@ live from the current specs — writing a spec closes the gap without re-running
 ## Stage 2 — reachability
 
 ```bash
-node dist/cli.js reachability /path/to/rn-app \
+npx tsx src/cli.ts reachability /path/to/rn-app \
   --specs specs.yaml \
   --summary
 # options: --platform <rn|web>  --entry <file...>  --package-specs <name...>  --all
-#          --analyze-packages <pkg...>  --app-packages <name...>
+#          --analyze-packages <pkg...>  --app-packages <name...>  --runtime-scripts <name...>
+#          --deployment <self-hosted|managed>  --host-os <windows|linux|macos>
+#          --no-storage-sources (the stored tier, on by default)  --navigation-sinks (opt-in)
+#          --scripts <contexts|analyze>  --script-approx-timeout <s>  --fail-on-script-exposure
 #          --concurrency <n>  --max-indirections <n>  --context <n>
 #          --taint-backend <inhouse|jelly>
 #          --taint-scope <auto|app-only|full>          (auto is the DEFAULT)
-#          --taint-strategy <shared|per-package>        (shared is the DEFAULT)
+#          --taint-strategy <per-package|shared>        (per-package is the DEFAULT; shared is experimental)
 #          --approx-timeout <sec>                       (default 300)
 #          --approx-module-timeout <sec>                (default 120, 0 = off)
 #          --jelly-bin <path>  --timeout <sec>  --log <file>  -o report.json
@@ -134,6 +141,20 @@ repo** as a vendored fork (`vendor/jelly`, with its compiled `lib/` checked in) 
 separate to install, no GraalVM needed (see [SETUP.md](SETUP.md)). Exit code is `3` when any finding is
 **confirmed-exploitable** (`reachable`/`used-in-app` **and** user input reaches the
 sink), so CI can gate on it.
+
+**Stored data is a review-level tier, on by default** (`--no-storage-sources`; per project on the web):
+`localStorage` / `sessionStorage.getItem()` results are a lower-trust source, consulted only for a vulnerable
+call (or a built-in DOM-XSS sink) that no direct source reaches. Such a finding is reported with taint `reaches`
+and `trust: "stored"`, labelled **stored, lower trust — review** in the summary and on the web (with its own
+list filter), and is **never confirmed**: it is in no confirmed count and raises neither exit `3` nor `5`. A
+finding a direct source already reaches keeps every field it has without the tier; the sinks of it that only
+stored data reaches are listed beside it (`taint.reviewSinks`, "N further sink(s)" in the summary and on the
+web), never among the confirmed ones. A value written with
+`setItem('k', v)` and read back with `getItem('k')` under the same **literal** key is a different matter: that
+is ordinary taint through the **storage bridge** (it can be confirmed, and the path shows the key and both
+sites); only a computed key or an unmatched read falls back to the review tier. Opt-in separately,
+`--navigation-sinks` reports input reaching `location.href` / `location.assign` / `location.replace` /
+`window.open` as `MARABOU-DOM-NAVIGATION`.
 
 ### Execution modes
 
@@ -223,10 +244,12 @@ left on those apps).
 | Approx per-module watchdog | **120 s** | `--approx-module-timeout <sec>` | abandons the interpretation of a single **file** (not package) whose interpreter is alive but has stopped answering: the interpreter is killed and the analysis continues without approx for the remaining modules. Clamped to what is left of the phase budget; `0` disables it (a wedged file then hangs the phase until `--approx-timeout`). Abandoning interpretation only loses hints, and hints only *add* edges |
 | Taint (data-flow) | **on** | `--no-taint` | answers "does user input reach the sink?" — required to confirm exploitability (with it off, nothing is confirmed) |
 | Network responses as sources | **on** | `--no-network-sources` | counts `fetch().json()` / axios `.data` as user input — the shape of the CVEs that consume downloaded data (parsers, tar, form-data). Only *adds* sources, so it can only widen the confirmed cut |
+| Stored data as a source (review level) | **on** | `--no-storage-sources` | `localStorage` / `sessionStorage` reads, only for sinks no direct source reaches; labelled, never confirmed |
 | Taint depth | **auto** | `--taint-scope app-only` | **auto** (default) traces the flow THROUGH dependency code, so a vulnerable call INSIDE a dependency can be confirmed. Its package list is DERIVED — the vulnerable packages and the packages holding the matched call sites (when pass 1's serialized value flow is reused inside a package's own pass, the graph carries that pass's analysis scope instead); nothing is configured by hand. `app-only` opts DOWN to the app closure: much cheaper (the only scope the in-house backend can serve) but blind to dependency-internal sinks. `include-packages` is a deprecated alias for auto |
-| Taint placement | **shared** (one pass for all packages) | `--taint-strategy per-package` | WHERE the value-flow pass runs — and, for the default, in *which process the fixpoint lives*. How the graph is obtained is NOT a choice: the value flow pass 1 serialized is read whenever the scope allows, and a failed export degrades to a solve on its own. Findings are identical either way on every application measured; a cost/robustness knob, not a recall one. See *Placement* below |
+| Taint placement | **per-package** (one bounded pass per package, inside its fork — the web's arrangement) | `--taint-strategy shared` (experimental) | WHERE the value-flow pass runs. `shared` runs one pass over the union of every package's scope — faster and lower-peak, but with two known gaps measured on the corpus (a source the union artifact cannot anchor reads `unknown` instead of `no-path`; dependency-internal sinks can be missing). For the shared placement, in *which process the fixpoint lives*: How the graph is obtained is NOT a choice: the value flow pass 1 serialized is read whenever the scope allows, and a failed export degrades to a solve on its own. Findings are identical either way on every application measured; a cost/robustness knob, not a recall one. See *Placement* below |
 | Taint backend | follows the scope | `--taint-backend inhouse\|jelly` | in-house (Babel def-use, ~53× faster) analyzes only your app source **by construction**, so it serves `--taint-scope app-only` and nothing else; every deeper scope needs `jelly`. Since `auto` is the default scope, the in-house engine is used only when you opt down. Asking for `inhouse` with a deeper scope is a **hard error**, never a silent override. Also via `MARABOU_TAINT_BACKEND`. The call graph is always Jelly |
-| Fixpoint bound | *(unbounded)* | `--max-indirections <n>` | caps Jelly's points-to fixpoint (less memory); marks the run reduced |
+| Scope cap | **6** packages (the same cap the web applies; measured on a micro-frontend where lodash's 28 chart-library dependents exceed 8 GB at 10 and run at 3.8 GB at 6) | `--max-scope-packages <n>`, `0` = no cap | caps a package's analysis scope — its production dependency path plus every package that depends on it. A hoisted utility's dependents can be a whole library family and exhaust the heap. The prod path is never cut; callers nearest the app are kept first. A capped package is a **reduced** analysis (`reducedReason: caller-closure-capped`): a "no path" reads `unknown`, never `not-reachable`. The summary prints the scope size and the cap |
+| Fixpoint bound | **3** (the same bound the web applies) | `--max-indirections <n>`, `0` = unbounded | caps Jelly's points-to fixpoint (less memory); marks the run reduced. The effective value is printed in the summary (`fixpoint ≤ 3 indirections`) and carried as `jelly.maxIndirections` in the JSON and in the web's analysis stats, so two runs can be compared on it |
 | Presentation | confirmed only | `--all` | show every finding, not just confirmed-exploitable |
 | Output | JSON | `--summary` | human-readable colored summary instead of the JSON report |
 | Debug log | *(off)* | `--log <file>` | write a detailed record of the scan: every step with who ran it and how, the exact Jelly command lines, and all of Jelly's output, errors and warnings. See *Debug log* below |
@@ -285,6 +308,12 @@ mode:
   apiPattern: "call <lodash>.template"   # also: read/write/import/component <pkg>.member
 ```
 
+A subpath module is written without its extension — `call <lodash/trim>` or
+`call <lodash/{trim,toNumber}>`, never `<lodash/trim.js>`: Jelly names the module
+`lodash/trim` whether the app imports `lodash/trim` or `lodash/trim.js`, so a
+`.js` subpath silently matches nothing. The schema rejects it, naming the fix (a
+package whose name ends in `.js`, like `<chart.js>`, is fine).
+
 Optional fields refine the **taint** pass (see below) and the inspect card:
 
 | Field | Purpose |
@@ -301,7 +330,7 @@ Don't hand-write from scratch — **scaffold** it from the lockfile + OSV, then
 refine the `apiPattern`s:
 
 ```bash
-node dist/cli.js gen-specs /path/to/app -o specs.yaml   # pre-fills id/CVE/package/versionRange
+npx tsx src/cli.ts gen-specs /path/to/app -o specs.yaml   # pre-fills id/CVE/package/versionRange
 # edit specs.yaml: replace the coarse "import <pkg>" with the vulnerable function
 ```
 
@@ -352,7 +381,7 @@ call is never presented as equivalent to a framework-asserted one.
 
 #### Frameworks modelled
 
-**19 frameworks / 89 contracts**: React Native, Expo, React DOM, Formik, Redux,
+**19 frameworks / 90 contracts**: React Native, Expo, React DOM, Formik, Redux,
 React Navigation, react-hook-form, TanStack Query, Apollo, tRPC, Radix UI,
 Firebase messaging, expo-notifications, react-native-camera,
 react-native-vision-camera, React (`createElement`, the JSX runtime, `lazy`) and
@@ -366,6 +395,11 @@ COMPILED package (`createElement` / `jsx` in its `dist/`). Jelly cannot see
 either, because both go through `next` and `react`, which it does not analyse.
 They reach into a package only when its files are in the analysis
 (`--app-packages`).
+
+A **workspace member** (a package of the same monorepo, linked into `node_modules`) is the app's own
+code and is followed without being named. A project that is itself a member (`packages/web`) is analysed
+with the workspace root as Jelly's base directory, so the hoisted `node_modules` and the sibling members
+are in view.
 
 React DOM contributes fifteen documented handlers on built-in elements —
 `onClick`, `onChange`, `onInput`, `onSubmit`, `onKeyDown`, `onKeyUp`, `onFocus`,
@@ -638,16 +672,53 @@ walks every file the app can statically load (a superset of what runs), it also
 notes where each spec's terminal member (`rename` for `call <joi>**.rename`) is
 spelled — as a property access, an object or destructuring key, an import or
 export specifier, or a string literal that could become a key. If the closure is
-bounded and the name appears in none of its files outside the package itself,
-nothing can call it: `not-reachable`, with the names and the file count on the
-finding (`apiAbsenceProof`). Blockers keep it `unknown` and are named in the
-reason so the reader can check them: the name spelled in the app or in another
-package (`` `email` is spelled in react-dom (…) ``), or a computed-name method call
-(`obj[k]()`) / `eval` in a file that imports the package. The dynamic-dispatch
-blocker is scoped to the package's importers on purpose — counting `obj[k]()`
-across all of `node_modules` would block the proof on nearly every real app. A
-pattern that does not end in a member name (`call <pkg>`, a call result, `**`) is
-simply not applicable. Advisories whose vulnerable member is also the package's
+bounded and the name appears in none of the files that could call it, nothing
+can: `not-reachable`, with the names and the file count on the finding
+(`apiAbsenceProof`). Which files could call it depends on where the member hangs:
+a member reached straight off the module path (`<node-forge>.tls.createConnection`)
+is reachable only through a binding of the module, so it is checked in the app's
+own files and in the files that import the package; a member reached through a
+call result or a wildcard (`<joi>.object().rename`, `<joi>**.rename`) sits on a
+value that can flow anywhere — a schema handed to a plugin — so it is checked in
+every loadable file. Blockers keep it `unknown` and are named in the reason so the
+reader can check them: the name spelled in the app, in a file that imports the
+package, or (for a call-result member) in another package
+(`` `email` is spelled in react-dom (…) ``), or a computed-name method call
+(`obj[k]()`) / `eval` in a file that imports the package. Both scopings exist for
+the same reason — counting react-dom's element tags or `obj[k]()` across all of
+`node_modules` blocked the proof on nearly every real app (78 corpus findings were
+held `unknown` by a name spelled only in react-dom's bundle). A pattern that does
+not end in a member name is handled by the binding-absence proof below when it
+names a module, and is otherwise (a call result, `**`, `import`) not applicable.
+
+**Binding-absence proof.** A pattern that names a module rather than a member —
+`call <axios>` (the module invoked), `call <lodash/template>` (a subpath module),
+`call <lodash/{trim,toNumber}>` (one per alternative), `component <next/script>`
+(the module rendered), `component <react-router/dom>.HydratedRouter` (one export
+rendered) — has no name to look for, so the probe follows every BINDING of the
+module instead: static imports (default, namespace, named, `{ default as x }`),
+`import x = require()`, `require()`/`import()` wherever they sit (`require('x')()`,
+`(await import('x')).default()`, `import('x').then(m => …)`), interop wrappers
+(`__importDefault(require('x')).default`, `(0, x.default)(…)`), `const` aliases and
+literal destructuring. Each use is classified: the module itself invoked
+(`m()`, `m.default()`, `new m()`, `m.call/apply/bind`, a tagged template), rendered
+(`<M/>`, `<M.default/>`), one member taken (`m.get()`, `<M.Link/>`,
+`import { Link }`), or used as a plain value — an argument, an assignment to a
+container, an export, a computed index — which blocks, because the value can then
+be invoked out of sight. Only files outside the package count, in the app and in
+the package's importers. Also blocking: a re-export of the package by a file
+outside it, a bundler runtime (`__webpack_require__`, esbuild's `__commonJS`/
+`__toESM`, a UMD/AMD wrapper, `System.register`, parcel) in a file importing it,
+an `exports` map in the package's manifest for a subpath pattern (another
+specifier may name the same module), and the API-absence blockers (computed
+dispatch, `eval`, an unparsable importer). A bare `<pkg>` pattern counts every
+specifier of the package (`axios/dist/node/axios.cjs` may be the same function);
+a subpath pattern counts its own module, normalised (`lodash/template.js`,
+`lodash/template/index` → `lodash/template`; `lodash.template` and
+`lodash/fp/template` are other modules). A not-reachable from this proof carries
+`provedBy: 'binding-absence'` and lists the bindings it checked in
+`apiAbsenceProof.bindings` and in the reason. Specs mixing member and module
+patterns need both proofs to hold. Advisories whose vulnerable member is also the package's
 everyday API (`validate`, `message`) stay `unknown`, which is correct.
 
 **Ambiguity gate.** A `not-reachable` verdict is downgraded to `unknown` whenever
@@ -812,8 +883,8 @@ findings on every application measured:
 
 | Strategy | Flag | How |
 |---|---|---|
-| **shared** (default) | *(none)* | one pass over all packages' targets, its graph **read from a value-flow artifact** that one extra Jelly subprocess serialized — no fixpoint in this process. Falls back to solving in-process if that export fails |
-| per-package | `--taint-strategy per-package` | each package runs its own pass inside its own fork, fed by that fork's own pass 1 — **the same arrangement the web uses**. Costs more (every package's pass 1 pays the export): measured 1:33.4 against 1:24.0, a gap that widens with the package count |
+| **per-package** (default) | *(none)* | each package runs its own pass inside its own fork, fed by that fork's own pass 1 — **the same arrangement the web uses**, so the two surfaces give the same taint results by construction. Costs more (every package's pass 1 exports its value flow). The merged report's `analysisReduced` is the OR over every package it analysed (a web analysis is one package), so a CLI run reads reduced whenever any of its packages did. |
+| shared (experimental) | `--taint-strategy shared` | one pass over all packages' targets, its graph **read from a value-flow artifact** that one extra Jelly subprocess serialized — no fixpoint in this process. Known gaps, measured on the corpus (2026-12-02): a source the union-scope artifact cannot anchor reads `unknown` instead of `no-path` (follow-redirects CVE-2026-40895), and dependency-internal sinks can be missing from the sink list (joi CVE-2026-48038: 1 of 4). Falls back to solving in-process if that export fails |
 
 `shared-dataflow` was a third name for the default and is now deprecated: it is accepted, warns,
 and means `shared`. The value-flow artifact stopped being a strategy — it is used whenever the
@@ -859,7 +930,7 @@ the subprocess boundary's safety — its heap is reclaimed on exit, a native
 cannot poison the run, and the worker's stdout cannot corrupt the report. A
 per-package artifact variant lost for a simpler reason: it paid the serialization
 round trip once per *package* (16× on one app) instead of once per run — the
-same cost today's `per-package` placement carries, which is why it is not the default.
+same cost today's `per-package` placement carries — accepted since 2026-12-03, when per-package became the default for agreeing with the web by construction.
 
 **The web platform does not use this flag at all.** One analysis job there is one
 package, so its forked worker consumes **pass 1's own artifact** — no second solve
@@ -878,6 +949,138 @@ carrying the peak RSS and how long the plateau lasted, with memory remedies. The
 watchdog only arms when a cap is configured, trips at 1.15× it, and requires a
 continuous 90-second plateau — `MARABOU_HEAP_PRESSURE=off` disables it (see
 `SETUP.md`).
+
+### Framework exposure: is the vulnerable feature enabled here?
+
+Most `next` advisories are triggered by the framework handling a request, not by
+a call the app makes, so they read `unknown` (framework-internal) or `reachable`
+by mere presence. For those the useful question is whether the **feature** the
+advisory needs is enabled in this project. A spec can declare it:
+
+```yaml
+exposure:
+  all: [image-optimizer, remote-images]   # every one must be on
+  any: [server-actions, use-cache]        # optional: at least one
+  host: [self-hosted]                     # only the deployment knows; never decided from code
+```
+
+**Version-dependent facts live in the spec, not in the detector.** Whether a config
+switch or a default applies depends on the installed release, and that knowledge
+belongs with the advisory. `exposure.when` states it, per feature, as conditions
+tried in order (`versions` is a semver range over the installed version):
+
+```yaml
+exposure:
+  all: [image-optimizer]
+  when:
+    image-optimizer:
+      - versions: "<13.1.0-0"
+        facts: { unoptimized-disables-optimizer: false, export-disables-optimizer: false }
+      - versions: ">=13.1.0 <13.2.4-0"
+        facts: { unoptimized-disables-optimizer: true, export-disables-optimizer: false }
+      - versions: ">=13.2.4"
+        facts: { unoptimized-disables-optimizer: true, export-disables-optimizer: true }
+        note: "the output:export gate appears at v13.2.4 packages/next/src/server/next-server.ts:395"
+```
+
+The fact names are a fixed vocabulary (`analysis/exposure-version-facts.ts`),
+validated by the spec schema on the CLI and on web uploads alike:
+`image-optimizer` → `unoptimized-disables-optimizer`, `export-disables-optimizer`
+(booleans); `unpinned-host` → `start-pins-host` (boolean); `webpack-build` /
+`turbopack-build` → `default-bundler` (`webpack` | `turbopack`). A detector never
+compares a version (a test fails if one does). **Conservative fallback:** a
+version-dependent feature with no `when`, or an installed version no condition
+covers (a pre-release left out on purpose, a release line the data does not
+state), reads **unknown** — never not-exposed.
+
+Each feature has a detector (`analysis/next-exposure.ts`) that reads the project's
+files and a **statically parsed** `next.config.{js,mjs,cjs,ts,mts}` — never
+executed — and answers:
+
+- **exposed**, with the evidence (file, line, config key);
+- **not-exposed**, with the evidence of absence — claimed only when the source
+  scan was complete and the config key is a literal;
+- **unknown** — a config exported as a function, a value read from the
+  environment, a spread, an incomplete scan, several Next apps under one root, or
+  a condition the detector does not compute. Never a default.
+
+`all` is not-exposed as soon as one feature is; exposed when all are; otherwise
+unknown. The finding gains an `exposure` field (outcome, per-feature evidence,
+host conditions, one-sentence reason) and the report an `exposure` summary; **the
+verdict, the confirmed cut and exit codes do not change**. The CLI prints the
+outcome under each finding and a summary line; the web shows a chip on the list
+and the evidence on the finding page.
+
+On the web list, **not-exposed findings are sorted below the others by default**, with a three-way switch
+(shown last / only / hidden; API `?notExposed=only|hide`, `?sort=exposure`). It is a view: they stay in every
+count and badge, and the confirmed cut does not look at exposure.
+
+Deployment facts are declared, not inferred: `--deployment self-hosted|managed`
+(default **self-hosted**, the conservative reading; a project setting on the web).
+Only `managed` turns an advisory whose `host` lists `self-hosted` into
+not-exposed. `--host-os windows|linux|macos` answers the one advisory that depends
+on the host OS; undeclared, it reads unknown. One empirical note behind the image
+detector: `/_next/image` is served by default even when the app never uses
+`next/image`; `images.unoptimized: true` makes it answer 404 (checked with
+`next start` on 16.1.6).
+
+### npm-script contexts: what the build and dev scripts load
+
+The verdicts above answer one question: can the **deployed app** reach the
+vulnerable code. A package that only a `package.json` script runs — a CSS build,
+a code generator, a dev server — reads `not-reachable` there (it is dev-only, or
+the app never loads it), which is true for the runtime and says nothing about the
+script. So every script is reported as its own **context**, beside the verdict
+and never in it:
+
+- **What a context is.** Each script's command is split on `&&`, `||`, `;`, `|`;
+  `npm run x` / `yarn x` follow the named script (cycles cut); `cross-env` and
+  `VAR=value` prefixes are skipped; shell no-ops (`rm`, `cp`, `echo`, …) are not
+  contexts. `node|tsx|ts-node|babel-node <file>` is a **node-script** context
+  rooted at the file; a `node_modules/.bin` command is a **bin** context rooted at
+  the tool's bin file, and the packages its configs name by string (a PostCSS
+  plugin, a Babel preset, a webpack loader — the same config scan the per-package
+  scope uses, per tool) count as loaded by it. Anything else is **opaque**:
+  `unknown`, never dropped. `start` is not a context: it is already an
+  app-runtime entry.
+- **The verdict per context (phase A, no call graph).** The static load closure
+  from the context's entry: the package absent from a bounded closure →
+  `not-reachable`; loaded → the API- and binding-absence proofs decide, else
+  `unknown` naming the script and the file; unbounded → `unknown`. A bin context
+  running the package's own command, or loading it from config, is `unknown`. A
+  context never says `reachable`.
+- **Where it shows.** `report.contexts` lists every context (entry, closure size,
+  bounded or not); a finding whose app-runtime verdict is `not-reachable` or
+  `unknown` carries `contexts` when some script does not prove the package
+  unreachable. The CLI summary prints an **npm scripts** block whatever the
+  confirmed cut hides (the advisories a script exposes are exactly the ones it
+  hides); the web shows the contexts on the finding page, and the vulnerability
+  list carries `scriptExposure`. Verdicts, the confirmed cut and exit codes are
+  unchanged.
+- **Production scripts.** A script that runs in production — a custom server
+  started with `npm run serve` — is not a build step. `--runtime-scripts serve`
+  (the project's **Runtime scripts** on the web) makes its entry an app-runtime
+  entry point instead of a context. A node-script context that listens on a port,
+  or that a `Dockerfile`/`Procfile`/compose file runs, is flagged as looking like a
+  server, with that suggestion.
+- **Phase B — `--scripts analyze` (opt-in; a project setting on the web).** For
+  each script that LOADS a vulnerable package, a forked Jelly pass rooted at the
+  script's entry, with the script's own inputs as taint sources: `cli:argv`
+  (`process.argv`, parsed command lines), `env` (`process.env`), `fs:read`
+  (`readFile*`, `createReadStream`, any `fs` import form) and `stdin`. A context
+  can then read `reachable`, with the path from the script's entry and, when
+  input reaches the vulnerable argument, the source kinds and a **trust note**
+  saying who would have to control them (whoever invokes the script, the build
+  environment, the files it reads). `used-in-app` inside a script stays `unknown`;
+  `not-reachable` still comes only from the static proofs. A tool running the
+  vulnerable package's **own** command (`next build` for a `next` advisory) is
+  not analysed and says so (`notAnalysed: "the package's own command"`). A pass
+  that dies makes that context `unknown` — never the run's failure. The approx
+  budget for script passes is short by default (`--script-approx-timeout`, 30 s):
+  scripts do I/O at top level and the interpreter would otherwise run them to its
+  full budget. `--fail-on-script-exposure` exits **5** when script input reaches
+  a vulnerable call in a script; exit 3 (app runtime) wins when both hold. App
+  verdicts, the confirmed cut and exit 3 are untouched.
 
 ### Confirmed-exploitable: the default high-precision cut
 
@@ -995,6 +1198,12 @@ What it adds on top of the CLI:
   the feature) say so instead of showing an empty canvas; graphs from older analyses
   lack the dependency layer, the data-flow (definition) layer, signatures and call
   text until re-analysed.
+- **Workspace summary** on the projects page — every project card added up (projects
+  scanned, dependencies and packages with advisories across the latest scans, the four
+  verdict tiers, the VEX triage ledger) and a **vulnerability history across all
+  projects**: at each scan event, the sum of every project's latest scan, with a table
+  view of the same numbers. A project re-scanned but not yet analysed is a gap in the
+  analysis rows, never a drop to zero.
 - **Scan history management** — keep or **delete** any scan. Deleting one removes
   the deep analyses and findings recorded against it (leaving them behind with no
   scan would make them undateable and undiffable, yet still counted); your

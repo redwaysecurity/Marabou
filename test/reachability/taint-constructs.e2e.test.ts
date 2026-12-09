@@ -46,6 +46,21 @@ const CONTAINER_CASES = [
   'object-property-shorthand', // `{ url }` rather than `{ url: q }`
   'object-property-indirect', // through an intermediate binding
   'container-push', // `values.push(q)` — the container built up, not written out
+  'dom-append', // `doc.documentElement.appendChild(doc.createComment(q))` → `sink(doc)`
+  'dom-set-attribute', // `el.setAttribute('k', q)` → `sink(el)`
+  'new-instance', // `new Holder(q)` → `sink(instance)`
+  'parse-result-member', // `const p = JSON.parse(q); p.e` — a field of the parse result
+  'parse-result-destructure', // `const { n } = JSON.parse(q)`
+  'string-match', // `q.match(re)` — a derived value, like split
+  'match-logical-receiver', // `(q.match(re) || []).forEach(cb)` — the receiver behind a default
+  'dom-content-read', // `host.innerHTML = q; host.textContent` — the content read back
+  'dom-content-read-spread', // `form.append(...host.childNodes)` — spread into a DOM mutator
+  'dom-implementation-factory', // `impl.createDocumentType('x', '', q)` → `impl.createDocument(…, doctype)`
+  'array-callback-result', // `['x'].map(() => String(q))` — the callback's return value
+  'array-callback-result-block', // the same with a block body and `return`
+  'destructure-array', // `const [, b] = q.split('.')` — a token-less initialiser
+  'destructure-object', // `const { 0: b } = q.split('.')`
+  'array-callback-element', // `q.split(',').forEach((cell) => …)` — the element parameter
   'container-nested', // that container placed inside another container
   'es5-closure-container', // an ES5 fn filling a container it closes over
   'es5-param-mutation', // an ES5 fn mutating an object it was handed

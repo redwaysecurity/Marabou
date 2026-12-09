@@ -1,0 +1,1 @@
+{ "name": "web-constructor-sink", "private": true, "version": "1.0.0", "type": "module", "dependencies": { "tinyws": "1.0.0" } }

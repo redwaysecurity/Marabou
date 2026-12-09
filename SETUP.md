@@ -18,14 +18,16 @@ external static analyzer that Marabou invokes as a subprocess.
 
 ```bash
 npm install
-npm run build      # compiles to ./dist
-npm link           # optional: exposes the `marabou` binary globally
+npx tsx src/cli.ts inventory <project-path>   # development: runs the source, nothing to rebuild
 ```
 
-During development you can run without building:
+The packaged CLI (`node dist/cli.js`, the `marabou` binary from `npm link`) is compiled by
+`npm run build` — and by `scripts/marabou.sh up`/`rebuild`, so a binary installed from this checkout
+tracks the server. It is NOT kept in sync by edits: rebuild after every pull before using `dist/`.
 
 ```bash
-npx tsx src/cli.ts inventory <project-path>
+npm run build      # compiles to ./dist
+npm link           # optional: exposes the `marabou` binary globally
 ```
 
 ## Running Stage 1 (inventory)
@@ -410,6 +412,11 @@ orchestration (and the server's deep-analyze) forks **one analysis worker per
 vulnerable package**, and the taint pass runs *inside* it — so when V8 hits the
 worker's heap cap it aborts the whole worker (`FATAL ERROR: Reached heap limit`
 → `SIGABRT`), which surfaces as a failed analysis rather than a partial result.
+On the CLI that failure is confined to the package: every advisory of the package
+whose worker died is reported `unknown` (cause `reduced-scope`, the reason quoting
+the failure), the package is named on stderr, and the other packages' findings are
+still written — the same per-package isolation the server has always had. Only a
+worker that cannot be STARTED at all (no loader, no Node) still fails the run.
 
 Node's default cap is derived from the host (~4 GB on a 16 GB machine) and is
 **not** enough for a large app: a 1500-file / 100+ entry-point Next.js closure
@@ -523,6 +530,7 @@ scripts/marabou.sh db-up       # only ensure Postgres is running + migrated
 scripts/marabou.sh db-down     # only stop Postgres (data volume kept)
 scripts/marabou.sh db-backup   # pg_dump to backups/ (keeps the last 20; skipped when the DB is empty)
 scripts/marabou.sh db-restore <file>
+scripts/marabou.sh specs-sync  # upsert bundled examples/ specs that are missing or changed in the global library (needs the server up)
 ```
 
 Then open **http://127.0.0.1:4000**.

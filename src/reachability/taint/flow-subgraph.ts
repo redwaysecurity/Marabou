@@ -15,6 +15,7 @@
  * PRESENTATION ONLY: this reads the graph after the taint BFS has finished and
  * writes nothing back.
  */
+import { toReportPath } from '../../util/report-paths.js';
 import type {
   FlowBudget,
   FlowEdge,
@@ -64,6 +65,42 @@ const BRIDGE_RATIONALE: Record<BridgeTechnique, string> = {
   'url-ctor':
     'new URL(x) / new URLSearchParams(x) parse their argument into an object Jelly models ' +
     'as unrelated, so the argument is bridged to the constructed object.',
+  'dom-node-factory':
+    'doc.createComment(x) / createTextNode(x) / createElement(x) build a DOM node from their ' +
+    'argument; Jelly has no DOM model, so the argument is bridged to the created node (which ' +
+    'appendChild/setAttribute then store into the document, see element-to-container).',
+  'storage-key':
+    'localStorage / sessionStorage hand back the string stored under a key. A setItem and a ' +
+    'getItem with the same literal key in the same store are bridged, value to read; Jelly has ' +
+    'no model of the store. Computed keys are not matched.',
+  'dom-content-read':
+    'childNodes/firstChild/innerHTML/textContent/… read off a tainted DOM node yield the ' +
+    'content written into it, which Jelly’s model does not connect, so the read is bridged ' +
+    'from the node.',
+  'array-callback-result':
+    'arr.map/flatMap/reduce(cb) build their result from what cb RETURNS, which Jelly does not ' +
+    'model for an unmodelled method, so the callback’s return expressions are bridged into the ' +
+    'call result.',
+  destructure:
+    'A destructuring declarator copies part of its initialiser into each binding; Jelly ' +
+    'destructures only from array/object tokens, which a bridged value (a string method’s ' +
+    'result) does not have, so the leaves are bridged from the initialiser.',
+  'parse-result-member':
+    'JSON.parse(s) returns a fresh object Jelly has no token for, so a property read or a ' +
+    'destructured field of the parse result is bridged from the result: a parsed document is ' +
+    'user data in every field.',
+  'new-instance':
+    'new X(x) stores its argument in the fields the constructor writes, which Jelly models as ' +
+    'properties of the object, not as the instance variable a sink receives; the arguments are ' +
+    'bridged to the constructed instance (coarse: the object is tainted whichever field holds it).',
+  'for-of-element':
+    'for (const x of xs) binds x to an element of xs through the iterator protocol, which yields ' +
+    'nothing for a collection Jelly has no tokens for (a fetched array), so the iterated value is ' +
+    'bridged to the loop variable.',
+  'array-callback-element':
+    'arr.map/forEach/filter/find/some/every/flatMap(cb) and reduce(cb) call cb with the ' +
+    'array’s elements, which Jelly does not model, so the receiver’s taint is bridged to the ' +
+    'callback’s element parameter.',
   'url-searchparams-prop':
     'Reading url.searchParams yields a query object Jelly does not relate to the URL it ' +
     'came from, so the URL’s taint is bridged to it.',
@@ -412,7 +449,5 @@ function labelOf(graph: FlowGraph, v: any, loc: ReturnType<typeof locOf>): strin
 }
 
 function rel(abs: string, projectPath: string): string {
-  const p = abs.replace(/\\/g, '/');
-  const root = projectPath.replace(/\\/g, '/').replace(/\/$/, '');
-  return p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p;
+  return toReportPath(abs, projectPath);
 }

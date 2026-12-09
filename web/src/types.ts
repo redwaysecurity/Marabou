@@ -47,6 +47,15 @@ export interface Project {
   rootPath: string;
   /** Packages that ARE the app (a micro-frontend's private packages), not deps. */
   appPackages: string[];
+  /** package.json scripts analysed as app runtime (a custom production server). */
+  runtimeScripts: string[];
+  /** Declared deployment; null = self-hosted (the conservative default). */
+  deployment: 'self-hosted' | 'managed' | null;
+  hostOs: 'windows' | 'linux' | 'macos' | null;
+  /** `analyze` = also run a Jelly pass per npm script that loads a vulnerable package. */
+  scriptAnalysis: 'analyze' | null;
+  /** The stored taint tier (localStorage / sessionStorage reads; review level). Default true. */
+  storageSources?: boolean;
   /** Per-project approx budget in seconds; null = the server's default (300). */
   approxTimeoutSec: number | null;
   /**
@@ -60,6 +69,8 @@ export interface Project {
    * (3); **0 = unbounded**. Lower = less memory, less recall.
    */
   maxIndirections: number | null;
+  /** Per-project cap on a package's analysis scope (prod path + dependents). null = the server's default (6); **0 = no cap**. */
+  maxScopePackages: number | null;
   createdAt: string;
 }
 
@@ -127,6 +138,29 @@ export interface Scan {
  */
 export interface ScanTrendPoint extends Scan {
   analyzed: boolean;
+  confirmedCount: number;
+  reachableCount: number;
+  unknownCount: number;
+  notReachableCount: number;
+}
+
+/**
+ * The workspace's vulnerability state right after one scan event — mirrors
+ * `WorkspaceTrendPoint` in `src/server/workspace-trend.ts`: every project's
+ * LATEST scan at that moment, summed. `analyzed: false` means no project's
+ * latest scan had a deep analysis; the chart draws a gap there, never a zero.
+ */
+export interface WorkspaceTrendPoint {
+  at: string;
+  scanId: string;
+  projectId: string;
+  projectName: string;
+  projectsScanned: number;
+  projectsAnalyzed: number;
+  dependencyCount: number;
+  vulnerableCount: number;
+  analyzed: boolean;
+  findingCount: number;
   confirmedCount: number;
   reachableCount: number;
   unknownCount: number;
@@ -282,6 +316,10 @@ export interface VulnerabilityRow {
   taintStatus?: TaintStatus | null;
   /** Confirmed-exploitable: verdict `reachable` AND taint `reaches`. */
   confirmed?: boolean;
+  /** Review level: reached only from stored data (localStorage / sessionStorage) — never confirmed. */
+  review?: boolean;
+  /** How many further sinks of this finding only stored data reaches (additive, review level). */
+  reviewSinks?: number;
   /** Package-level/informational detection (import/read/component presence, no
    *  taint-traceable call sink) — reachability-classified, never taint-confirmed. */
   informational?: boolean;
@@ -292,6 +330,10 @@ export interface VulnerabilityRow {
   /** For an `unknown` verdict, the machine-readable cause (for grouping/filtering);
    *  null/undefined for any other verdict. */
   unknownCause?: UnknownCause | null;
+  /** Framework exposure outcome; null/undefined when the advisory's spec declares none. */
+  exposure?: ExposureOutcome | null;
+  /** npm scripts in which this advisory is not proven unreachable (`script:build:css`). */
+  scriptExposure?: string[];
 }
 
 export interface JellyStats {
@@ -382,6 +424,8 @@ export interface TaintPathNode {
   callCol?: number;
   /** Synthetic (modeled) edge into this node. */
   bridge?: 'string-method' | 'react-state' | 'promise';
+  /** A modelled hop's own sentence (the storage key and both sites), when its technique carries one. */
+  note?: string;
 }
 
 /** One vulnerable call site reached by user input, with its data-flow path. */
@@ -425,6 +469,55 @@ export interface TaintFinding {
   /** Representative path (first sink), kept for compact display. */
   path?: TaintPathNode[];
   reason: string;
+  /** `stored`: reached only from stored data (localStorage / sessionStorage) — review level, never confirmed. */
+  trust?: 'stored';
+  /** Additive, review level: further sinks only stored data reaches. Never in `sinks`, never confirmed. */
+  reviewSinks?: TaintSinkHit[];
+  reviewSources?: string[];
+}
+
+/** A script context as an analysis saw it, with this analysis's verdict counts (`GET /api/analyses/:id/contexts`). */
+export interface AnalysisContextRow {
+  name: string;
+  command: string;
+  kind: 'node-script' | 'bin' | 'opaque';
+  entry?: string;
+  binPackage?: string;
+  configNamed?: string[];
+  via?: string[];
+  serverLike?: string;
+  closure?: { bounded: boolean; files: number; packages: number };
+  counts: { reachable: number; unknown: number; notReachable: number };
+}
+
+export interface AnalysisContexts {
+  analysisId: string;
+  projectId: string;
+  package: string;
+  contexts: AnalysisContextRow[];
+}
+
+export type ExposureOutcome = 'exposed' | 'not-exposed' | 'unknown';
+export interface FindingExposure {
+  outcome: ExposureOutcome;
+  features: { id: string; outcome: ExposureOutcome; evidence: { file?: string; line?: number; key?: string; note: string }[] }[];
+  hostConditions?: string[];
+  reason: string;
+}
+
+/** One npm-script context's verdict for a finding (phase A: static load closure, no call graph). */
+export interface FindingContext {
+  context: string;
+  command: string;
+  kind: 'node-script' | 'bin' | 'opaque';
+  verdict: 'reachable' | 'not-reachable' | 'unknown';
+  reason: string;
+  unknownReason?: UnknownReason;
+  provedBy?: string;
+  phase?: 'A' | 'B';
+  notAnalysed?: string;
+  evidencePath?: { file: string; line?: number; name?: string }[];
+  taint?: { status: string; sourceKinds?: string[]; trust?: string[] };
 }
 
 export interface FindingDetail {
@@ -456,6 +549,12 @@ export interface FindingDetail {
   informational?: boolean | null;
   /** For an `unknown` verdict: the structured cause + concise next action. */
   unknownReason?: UnknownReason | null;
+  /** The static proof behind a `not-reachable` verdict; null otherwise. */
+  provedBy?: 'static-load' | 'api-absence' | 'binding-absence' | null;
+  /** Is the framework feature this advisory needs enabled in the project? Additive; never changes the verdict. */
+  exposure?: FindingExposure | null;
+  /** The advisory's verdict per npm script — separate from the app-runtime verdict above. */
+  contexts?: FindingContext[] | null;
   callGraph: SerializedCallGraph | null;
   jellyStats: JellyStats | null;
   /** Analysis-level taint metadata — `scope` tells how deep the data-flow pass
@@ -684,7 +783,11 @@ export interface TransformEdgeData {
   role?: string;
   /** Shared by the edges of one multi-input operation (and of one merge). */
   opId: string;
-  /** Step number along the finding's trace; shared by one operation. Absent off-path. */
+  /**
+   * Step number along the DISPLAYED finding's trace; shared by one operation.
+   * A view field: the server sends the numbers per trace (`DefinitionTrace.steps`,
+   * `highlight.definition.steps`) and `applyTraceSteps` projects them here.
+   */
   seq?: number;
   /** One of several definitions that may reach this read (branch / loop). */
   merged?: boolean;
@@ -696,6 +799,8 @@ export interface DefinitionTrace {
   sink: { file: string; line: number };
   nodeIds: string[];
   edgeIds: string[];
+  /** Edge id → step number along THIS trace. Absent on graphs persisted before. */
+  steps?: Record<string, number>;
 }
 
 export interface DefinitionFlowLayer {
@@ -765,7 +870,7 @@ export interface FindingFlowGraph {
   highlight: {
     nodeIds: string[];
     /** This finding's own steps through the definition layer, when the graph has one. */
-    definition?: { nodeIds: string[]; edgeIds: string[] };
+    definition?: { nodeIds: string[]; edgeIds: string[]; steps?: Record<string, number> };
   };
 }
 

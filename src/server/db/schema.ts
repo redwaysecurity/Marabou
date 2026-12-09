@@ -69,6 +69,40 @@ export const projects = pgTable('projects', {
    * settable BEFORE the first scan, which already deep-analyses every package.
    */
   maxIndirections: integer('max_indirections'),
+  /**
+   * Cap on a package's analysis SCOPE for THIS project (`--max-scope-packages`):
+   * its prod path plus the packages that depend on it, in packages. NULL = use
+   * `DEFAULT_MAX_SCOPE_PACKAGES`; **0 = no cap**. Per project like the bound
+   * above: a hoisted utility's dependent family (lodash under a charting library)
+   * is a property of the app, and the cap is what lets such a package finish at
+   * all. A capped package is a reduced analysis.
+   */
+  maxScopePackages: integer('max_scope_packages'),
+  /**
+   * package.json scripts that run in PRODUCTION (a custom server): their entry
+   * files are analysed as app-runtime entries, not as script contexts. Empty for
+   * a normal app. Forwarded to the runner as `runtimeScripts`.
+   */
+  runtimeScripts: jsonb('runtime_scripts').$type<string[]>().notNull().default([]),
+  /**
+   * How the app is deployed, for advisories that affect self-hosted deployments
+   * only: NULL = `self-hosted` (the conservative default), or `managed`. Declared
+   * by the user, never inferred. `hostOs` is the production host's OS, when known.
+   */
+  deployment: text('deployment'),
+  /**
+   * npm-script contexts depth: NULL = contexts only (phase A, the default);
+   * `analyze` = also a Jelly pass per script that loads a vulnerable package
+   * (phase B). Opt-in: it adds a forked pass per (script, package).
+   */
+  scriptAnalysis: text('script_analysis'),
+  /**
+   * The stored taint tier (localStorage / sessionStorage reads as a lower-trust
+   * source, review level). ON by default, like the CLI; `false` = opted out
+   * (`--no-storage-sources`).
+   */
+  storageSources: boolean('storage_sources').notNull().default(true),
+  hostOs: text('host_os'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -123,6 +157,8 @@ export const analyses = pgTable(
     flowGraph: jsonb('flow_graph'),
     /** Report-level taint summary: { enabled, sourcesDetected, reaches, error }. */
     taint: jsonb('taint'),
+    /** The project's npm-script contexts as the analysis saw them (report.contexts). */
+    contexts: jsonb('contexts'),
     /**
      * BASENAME of this analysis's debug log, under `MARABOU_LOG_DIR`.
      *
@@ -171,6 +207,8 @@ export const findings = pgTable(
      *  Snapshotted from the analysis (it depends on the run's ambiguity/closure, not
      *  the spec), null for a non-unknown verdict. */
     unknownReason: jsonb('unknown_reason'),
+    /** Which static proof decided a `not-reachable` (`static-load` | `api-absence` | `binding-absence`); NULL otherwise. */
+    provedBy: text('proved_by'),
     /** Package-level/informational detection (import/read/component presence, no
      *  taint-traceable call sink) — snapshotted from the spec at analysis time. */
     informational: boolean('informational').notNull().default(false),
@@ -178,6 +216,10 @@ export const findings = pgTable(
     requiresFeature: text('requires_feature'),
     /** NOT APPLICABLE: the gated feature is confidently absent from the project. */
     notApplicable: boolean('not_applicable').notNull().default(false),
+    /** Framework exposure of this advisory: { outcome, features[], hostConditions?, reason }; null when its spec declares none. */
+    exposure: jsonb('exposure'),
+    /** npm-script contexts for this advisory ([{ context, command, kind, verdict, reason, … }]); null when none. */
+    contexts: jsonb('contexts'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [

@@ -152,3 +152,123 @@ describe('devOnlyReportFromSpecs', () => {
     expect(rep.findings.map((f) => f.advisoryId)).toEqual(['GHSA-1', 'GHSA-2']);
   });
 });
+
+import { analysisScope, configNamedPackages } from '../../src/reachability/per-package/scope.js';
+import { promises as fsp } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+/**
+ * The scope decision: prod path ∪ callers, callers the bounded load closure
+ * omits pruned (config-named ones kept), the rest ranked by distance from the
+ * app and capped. A hoisted utility's caller closure can be a whole dependent
+ * family (lodash under a 28-package charting library on the 2026-12-02 audit
+ * project, >8 GB in Jelly on either surface); the cap keeps one such package
+ * from taking the run with it, and marks the analysis reduced.
+ */
+describe('analysisScope — pruning and the cap', () => {
+  const inv = (): InventoryReport => ({
+    project: '/proj',
+    generatedAt: '2020-01-01T00:00:00Z',
+    lockfileType: 'npm',
+    dependencyCount: 6,
+    vulnerableCount: 0,
+    dependencies: [
+      dep('util', 'prod', ['<app>', 'util']),
+      dep('direct-user', 'prod', ['<app>', 'direct-user']),
+      dep('chart', 'prod', ['<app>', 'chart']),
+      dep('chart-a', 'prod', ['<app>', 'chart', 'chart-a']),
+      dep('chart-b', 'prod', ['<app>', 'chart', 'chart-b']),
+      dep('plugin', 'prod', ['<app>', 'tool', 'plugin']),
+    ],
+  });
+  // Reverse edges: who depends on `util`.
+  const rev: ReverseDepEdges = new Map([
+    ['util', new Set(['direct-user', 'chart-a', 'chart-b', 'plugin'])],
+    ['chart-a', new Set(['chart'])],
+    ['chart-b', new Set(['chart'])],
+  ]);
+
+  it('without closure or cap: prod path ∪ full caller closure, as before', () => {
+    const d = analysisScope(inv(), rev, 'util', {});
+    expect(d.prodPath).toEqual(['util']);
+    expect(new Set(d.packages)).toEqual(new Set(['util', 'direct-user', 'chart-a', 'chart-b', 'chart', 'plugin']));
+    expect(d.capped).toBe(false);
+    expect(d.prunedByClosure).toEqual([]);
+    expect(analysisScopePackages(inv(), rev, 'util').sort()).toEqual([...d.packages].sort());
+  });
+
+  it('prunes a caller the bounded closure omits, keeps one a config file names', () => {
+    const d = analysisScope(inv(), rev, 'util', {
+      loadClosure: { bounded: true, loadedPackages: new Set(['util', 'direct-user', 'chart', 'chart-a']) },
+      configNamed: new Set(['plugin']),
+    });
+    expect(d.prunedByClosure).toEqual(['chart-b']);
+    expect(d.keptByConfig).toEqual(['plugin']);
+    expect(d.packages).not.toContain('chart-b');
+    expect(d.packages).toContain('plugin');
+    expect(d.capped).toBe(false);
+  });
+
+  it('prunes nothing when the closure is unbounded', () => {
+    const d = analysisScope(inv(), rev, 'util', { loadClosure: { bounded: false, loadedPackages: new Set() } });
+    expect(d.prunedByClosure).toEqual([]);
+    expect(d.packages).toHaveLength(6);
+  });
+
+  it('caps by distance from the app — the direct dependent stays, the family leaves — and never cuts the prod path', () => {
+    const d = analysisScope(inv(), rev, 'util', { cap: 3 });
+    expect(d.cap).toBe(3);
+    expect(d.capped).toBe(true);
+    // util (prod path) + the two nearest callers (depth 2: chart, direct-user).
+    expect(d.packages).toEqual(['util', 'chart', 'direct-user']);
+    // Dropped, farthest first.
+    expect(d.dropped).toEqual(['plugin', 'chart-b', 'chart-a']);
+    const tight = analysisScope(inv(), rev, 'util', { cap: 1 });
+    expect(tight.packages).toEqual(['util']);
+    expect(tight.capped).toBe(true);
+  });
+
+  it('a cap of 0 or undefined is no cap', () => {
+    expect(analysisScope(inv(), rev, 'util', { cap: 0 }).capped).toBe(false);
+    expect(analysisScope(inv(), rev, 'util', { cap: 0 }).cap).toBeUndefined();
+  });
+
+  it('is not capped when the scope already fits', () => {
+    const d = analysisScope(inv(), rev, 'util', { cap: 10 });
+    expect(d.capped).toBe(false);
+    expect(d.packages).toHaveLength(6);
+  });
+});
+
+describe('configNamedPackages', () => {
+  it('finds installed packages that a build config names by string, and nothing else', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'marabou-cfg-'));
+    try {
+      await fsp.writeFile(
+        path.join(dir, 'next.config.js'),
+        "module.exports = { webpack: (c) => { c.module.rules.push({ test: /\\.html$/, use: 'html-loader' }); return c; }, images: { domains: ['cdn.example.test'] } };\n",
+      );
+      await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', babel: { plugins: ['babel-plugin-styled-components', './local-plugin'] } }));
+      const inventory: InventoryReport = {
+        ...inv0(),
+        dependencies: [dep('html-loader', 'prod', ['<app>', 'html-loader']), dep('babel-plugin-styled-components', 'prod', ['<app>', 'babel-plugin-styled-components']), dep('lodash', 'prod', ['<app>', 'lodash'])],
+      };
+      const named = await configNamedPackages(dir, inventory);
+      expect([...named].sort()).toEqual(['babel-plugin-styled-components', 'html-loader']);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+  it('is empty when there is no config', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'marabou-cfg-'));
+    try {
+      expect((await configNamedPackages(dir, inv0())).size).toBe(0);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+  function inv0(): InventoryReport {
+    return { project: '/proj', generatedAt: '2020-01-01T00:00:00Z', lockfileType: 'npm', dependencyCount: 0, vulnerableCount: 0, dependencies: [] };
+  }
+});

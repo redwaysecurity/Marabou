@@ -303,6 +303,47 @@ describe('verdictForSpec — unknownReason (structured cause)', () => {
       expect(verdictForSpec('m0', spec({ apiPattern: 'call <lodash>' }), bare).verdict).toBe('unknown');
     });
 
+    it('a bare module pattern is decided by the BINDING-absence proof, which names itself and the bindings checked', () => {
+      const bindings = (call: boolean) => ({
+        lodash: { specs: { lodash: { members: { map: { count: 3, files: ['src/a.js'] } }, ...(call ? { call: { count: 1, files: ['src/b.js'] } } : {}) } }, hasExportsMap: false },
+      });
+      const mk = (call: boolean) =>
+        makeCtx({
+          matches: {},
+          staticLoadProof: {
+            bounded: true,
+            loadedPackages: new Set(['lodash']),
+            apiUsage: { filesScanned: 120, names: {}, namesInImporters: {}, dynamicDispatch: {}, importers: { lodash: 2 }, bindings: bindings(call) },
+          },
+        });
+      const proven = verdictForSpec('m0', spec({ apiPattern: 'call <lodash>' }), mk(false));
+      expect(proven.verdict).toBe('not-reachable');
+      expect(proven.provedBy).toBe('binding-absence');
+      expect(proven.apiAbsenceProof).toEqual({ names: [], filesScanned: 120, bindings: ['"lodash" called'] });
+      expect(proven.reason).toContain('(binding-absence proof)');
+      const blocked = verdictForSpec('m0', spec({ apiPattern: 'call <lodash>' }), mk(true));
+      expect(blocked.verdict).toBe('unknown');
+      expect(blocked.reason).toContain('the binding of "lodash" is called (src/b.js)');
+    });
+
+    it('is BLOCKED for a framework/build-injected package: its own code calls the API from inside', () => {
+      // Spelled only inside the package — which would prove absence for an ordinary
+      // dependency — but the package is force-loaded by the build (transform-runtime),
+      // whose compiled output calls the helper without the app ever naming it.
+      const ctx = makeCtx({
+        matches: {},
+        ...usage({ template: { lodash: { count: 4, files: ['node_modules/lodash/lodash.js'] } } }),
+      });
+      ctx.staticLoadProof!.frameworkRuntime = new Set(['lodash']);
+      ctx.staticLoadProof!.frameworkRuntimeWhy = { lodash: 'babel.config.json enables transform-runtime' };
+      const f = verdictForSpec('m0', spec(), ctx);
+      expect(f.verdict).toBe('unknown');
+      expect(f.unknownReason?.cause).toBe('loaded-no-match');
+      expect(f.apiAbsenceProof).toBeUndefined();
+      expect(f.reason).toContain('loaded by the framework or build toolchain, whose own code inside the package can call the API');
+      expect(f.reason).toContain('babel.config.json enables transform-runtime');
+    });
+
     it('never touches a finding with a match: reachable stays reachable', () => {
       const ctx = makeCtx({ matches: { m0: [IN_REACHABLE_APP] }, ...usage({}) });
       expect(verdictForSpec('m0', spec(), ctx).verdict).toBe('reachable');
@@ -338,10 +379,88 @@ describe('verdictForSpec — unknownReason (structured cause)', () => {
     expect(f.unknownReason?.cause).toBe('framework-internal');
   });
 
+  it('framework-internal: the reason says WHY the runtime is loaded when the closure recorded it', () => {
+    const why = 'babel.config.json enables @babel/plugin-transform-runtime, which rewrites Babel\'s helpers into imports of @babel/runtime in the compiled output';
+    const ctx = makeCtx({
+      matches: { m0: [IN_DEAD_DEP] },
+      reducedAnalysis: true,
+      staticLoadProof: {
+        bounded: true,
+        loadedPackages: new Set(['lodash']),
+        frameworkRuntime: new Set(['lodash']),
+        frameworkRuntimeWhy: { lodash: why },
+      },
+    });
+    const f = verdictForSpec('m0', spec(), ctx);
+    expect(f.verdict).toBe('unknown');
+    expect(f.unknownReason?.cause).toBe('framework-internal');
+    expect(f.reason).toContain('loaded by the framework or build toolchain rather than by an app import');
+    expect(f.reason).toContain(why);
+  });
+
+  it('framework-internal: the WHY is also on the "never loaded from the entry points" branch', () => {
+    // No match at all and Jelly saw no load (a build-injected package is import-invisible):
+    // the closure force-loaded it, so the reduced-scope unknown must say why.
+    const why = 'babel.config.json enables @babel/plugin-transform-runtime';
+    const ctx = makeCtx({
+      matches: {},
+      reachablePackages: new Set(),
+      reducedAnalysis: true,
+      staticLoadProof: { bounded: true, loadedPackages: new Set(['ghost']), frameworkRuntime: new Set(['ghost']), frameworkRuntimeWhy: { ghost: why } },
+    });
+    const f = verdictForSpec('m0', spec({ package: 'ghost' }), ctx);
+    expect(f.verdict).toBe('unknown');
+    expect(f.unknownReason?.cause).toBe('framework-internal');
+    expect(f.reason).toContain('never loaded from the configured entry points');
+    expect(f.reason).toContain(why);
+  });
+
   it('a non-unknown verdict carries no unknownReason', () => {
     const ctx = makeCtx({ matches: { m0: [IN_REACHABLE_APP] } });
     const f = verdictForSpec('m0', spec(), ctx);
     expect(f.verdict).toBe('reachable');
     expect(f.unknownReason).toBeUndefined();
+  });
+});
+
+
+/**
+ * Which reachable match site the evidence path leads to must not depend on the
+ * ORDER Jelly listed the matches in — that order follows the spec/pattern order,
+ * which differs between the CLI (file order) and the web (library row order), and
+ * the 2026-12-02 audit found 190 findings whose evidence differed for that reason
+ * alone. The path shown is the SHORTEST over every reachable site, ties broken by
+ * (file, line) of the target function; used-in-app picks its site the same way.
+ */
+describe('verdictForSpec — target choice is order-independent', () => {
+  // Two reachable targets: fn5 (lodash.template, depth 3: 0→1→3→5) and fn3
+  // (reachableFn in app code, depth 2: 0→1→3). fn3 is the nearer one.
+  const FAR = `${PROJ}/node_modules/lodash/lodash.js:105:1:105:10`; // inside fn5
+  const NEAR = IN_REACHABLE_APP; // inside fn3
+
+  it('leads to the nearest reachable site even when Jelly listed it last', () => {
+    const listedFarFirst = verdictForSpec('m0', spec(), makeCtx({ matches: { m0: [FAR, NEAR] } }));
+    const listedNearFirst = verdictForSpec('m0', spec(), makeCtx({ matches: { m0: [NEAR, FAR] } }));
+    expect(listedFarFirst.verdict).toBe('reachable');
+    expect(listedFarFirst.evidencePath?.map((h) => `${h.file}:${h.line}`)).toEqual(
+      listedNearFirst.evidencePath?.map((h) => `${h.file}:${h.line}`),
+    );
+    expect(listedFarFirst.evidencePath?.at(-1)?.file).toBe('src/feature.js');
+    expect(listedFarFirst.callSite).toEqual(listedNearFirst.callSite);
+  });
+
+  it('breaks an equal-depth tie by (file, line), not by listing order', () => {
+    // Give the dead app function a caller so two app targets sit at the same depth.
+    const cg: JellyCallGraph = { ...CG, fun2fun: [...CG.fun2fun, [1, 4]] };
+    const model = new CallGraphModel(cg, PROJ, new Map([['lodash', '4.17.15']]));
+    const { reachable, parent } = model.computeReachable(model.entryFunctionIndices([`${PROJ}/index.js`]));
+    const ctx = (matches: JellyMatches): VerdictContext => ({
+      model, reachableSet: reachable, parent, ambiguityCount: 0, reachablePackages: new Set(['lodash']), reducedAnalysis: false, staticLoadProof: null, matches,
+    });
+    const a = verdictForSpec('m0', spec(), ctx({ m0: [IN_DEAD_APP, IN_REACHABLE_APP] }));
+    const b = verdictForSpec('m0', spec(), ctx({ m0: [IN_REACHABLE_APP, IN_DEAD_APP] }));
+    expect(a.callSite).toEqual(b.callSite);
+    // feature.js line 2 (reachableFn) sorts before line 6 (deadFn).
+    expect(a.callSite?.line).toBe(3);
   });
 });

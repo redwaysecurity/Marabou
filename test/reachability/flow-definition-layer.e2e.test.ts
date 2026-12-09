@@ -36,12 +36,17 @@ async function run(flowGraph: boolean, scope?: 'app-only') {
   return analyzeTaint({ projectPath: fixture, appFiles, advisories, flowGraph, ...(scope ? { scope } : {}) });
 }
 
+/** The step number of `e` along the advisory's trace (the TRACE's, never the edge's). */
+function stepNo(layer: DefinitionFlowLayer, advisoryId: string, e: FlowEdge): number | undefined {
+  return layer.traces.find((x) => x.advisoryId === advisoryId)!.steps?.[e.id];
+}
+
 function stepsOf(layer: DefinitionFlowLayer, advisoryId: string): FlowEdge[] {
   const t = layer.traces.find((x) => x.advisoryId === advisoryId);
   expect(t, `no trace for ${advisoryId}`).toBeDefined();
   return t!.edgeIds
     .map((id) => layer.edges.find((e) => e.id === id)!)
-    .sort((a, b) => (a.transform!.seq ?? 0) - (b.transform!.seq ?? 0));
+    .sort((a, b) => (stepNo(layer, advisoryId, a) ?? 0) - (stepNo(layer, advisoryId, b) ?? 0));
 }
 
 const name = (layer: DefinitionFlowLayer, id: string): string => {
@@ -67,9 +72,11 @@ describe('enriched flow graph — definition layer (real Jelly)', () => {
       let last = 0;
       for (const e of es) {
         expect(e.transform, `${e.id} has no transform`).toBeDefined();
-        expect(e.transform!.seq).toBeGreaterThanOrEqual(last);
-        last = e.transform!.seq!;
+        const n = stepNo(layer!, t.advisoryId, e);
+        expect(n, `${e.id} has no step on ${t.advisoryId}`).toBeGreaterThanOrEqual(last);
+        last = n!;
         expect(e.transform!.label.length).toBeGreaterThan(0);
+        expect(e.transform!.seq).toBeUndefined(); // numbers live on the trace, not the edge
       }
       // The trace ends at the value handed to the sink.
       const lastEdge = es[es.length - 1]!;
@@ -95,7 +102,7 @@ describe('enriched flow graph — definition layer (real Jelly)', () => {
     const two = stepsOf(layer!, 'def-two-inputs');
     const plus = layer!.edges.filter((e) => e.transform!.opId === two[0]!.transform!.opId);
     expect(plus).toHaveLength(2); // q and dOther, one operation
-    expect(new Set(plus.map((e) => e.transform!.seq)).size).toBe(1);
+    expect(new Set(plus.map((e) => stepNo(layer!, 'def-two-inputs', e))).size).toBe(1);
 
     const br = stepsOf(layer!, 'def-branch');
     const intoSink = br.filter((e) => name(layer!, e.to) === 'sink-arg');

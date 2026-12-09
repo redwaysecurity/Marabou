@@ -52,7 +52,7 @@ export function SinkTrace({ path, sinkIndex, shownStep, onOpen }: Props) {
               </span>
               <span className="trace-call">{n.call ?? n.label}</span>
             </span>
-            {n.bridge && <span className="trace-pkg">{bridgeLabel(n.bridge)}</span>}
+            {n.note ? <span className="trace-pkg">{n.note}</span> : n.bridge && <span className="trace-pkg">{bridgeLabel(n.bridge)}</span>}
           </button>
         );
       })}

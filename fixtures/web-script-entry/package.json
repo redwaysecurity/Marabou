@@ -1,0 +1,16 @@
+{
+  "name": "web-script-entry",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "npm run build:css && npm run codegen",
+    "build:css": "cross-env NODE_ENV=production node scripts/build-css.mjs",
+    "codegen": "node scripts/codegen.mjs --out src/generated.js",
+    "styles": "fake-css-tool --watch",
+    "serve": "node scripts/serve.mjs",
+    "clean": "rm -rf dist",
+    "start": "node src/main.js"
+  },
+  "dependencies": { "react": "18.2.0" },
+  "devDependencies": { "postcss": "8.4.30", "postcss-nested": "6.0.0", "fake-css-tool": "1.0.0" }
+}

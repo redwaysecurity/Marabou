@@ -168,7 +168,7 @@ export const forkRunner: ForkRunner = (params, onProgress, signal) =>
       reject(new MarabouError(`Failed to start analysis worker: ${err.message}`));
     });
 
-    child.on('exit', (code, exitSignal) => {
+    const decide = (code: number | null, exitSignal: NodeJS.Signals | null): void => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -285,6 +285,31 @@ export const forkRunner: ForkRunner = (params, onProgress, signal) =>
           oom ? hint : undefined,
         ),
       );
+    };
+
+    // `exit` can fire BEFORE the last IPC message is delivered: the worker awaits
+    // the send callback (the payload reached the kernel pipe) and exits 0, and
+    // the parent may observe the exit before it has read that pipe. Deciding on
+    // `exit` alone turned a finished analysis into "exited without a result
+    // (code=0, signal=none)" — once in 780 corpus analyses (2026-12-04, a
+    // react-router job whose scan log ends after a completed pass 2). A clean
+    // exit with nothing received waits for `disconnect`, which Node emits only
+    // after the channel has drained; everything else (a signal, a non-zero code,
+    // a cancel, the watchdog) is decided at once, as before.
+    child.on('exit', (code, exitSignal) => {
+      if (settled) return;
+      const cleanExitNothingReceived = code === 0 && !exitSignal && !result && !failure && !aborted && !pressureKilled;
+      if (!cleanExitNothingReceived || !child.connected) {
+        decide(code, exitSignal);
+        return;
+      }
+      const grace = setTimeout(() => decide(code, exitSignal), 5_000);
+      grace.unref();
+      child.once('disconnect', () => {
+        clearTimeout(grace);
+        // Messages that were in the pipe have been dispatched by now.
+        setImmediate(() => decide(code, exitSignal));
+      });
     });
 
     const start: StartMessage = { type: 'start', params };

@@ -179,6 +179,14 @@ export type InvocationTrigger =
    */
   | { kind: 'entry-default-export' }
   /**
+   * A function exported from a module whose first statement is the
+   * `'use server'` directive: a Server Function. The framework registers every
+   * such export as an endpoint and invokes it when a client posts to it — no
+   * JavaScript in the app calls it (a `<form action={fn}>` only references it,
+   * usually from another file, where a JSX-attribute model cannot resolve it).
+   */
+  | { kind: 'use-server-export' }
+  /**
    * A callback prop handed to a component defined in the ANALYZED SOURCE, which
    * that component provably invokes. Unlike every other trigger this one is not
    * keyed by a framework's API at all — it is discovered structurally, by
@@ -323,6 +331,8 @@ export function frameworkTechniqueId(model: FrameworkInvocation): string {
       return `${base}:call-arg-prop:${t.method}#${t.argIndex}.${t.prop}`;
     case 'entry-default-export':
       return `${base}:entry-default-export`;
+    case 'use-server-export':
+      return `${base}:use-server-export`;
     case 'component-prop':
       return `${base}:component-prop`;
     case 'import-call':
@@ -652,6 +662,19 @@ export const REACT_NATIVE_INVOCATIONS: FrameworkInvocation[] = [
     guarantee:
       'expo: "registerRootComponent(component) … sets the initial component to render." ' +
       'docs.expo.dev/versions/latest/sdk/register-root-component/',
+  },
+  {
+    trigger: { kind: 'use-server-export' },
+    framework: 'next',
+    label: 'the framework invokes an exported Server Function',
+    requires: ['next'],
+    guarantee:
+      'react.dev/reference/rsc/use-server: "Add \'use server\' at the top of an async function body to ' +
+      'mark the function as callable by the client … Instead of individually marking functions with ' +
+      '\'use server\', you can add the directive to the top of a file to mark all exports within that ' +
+      'file as Server Functions that can be used anywhere, including imported in client code." ' +
+      'nextjs.org/docs/app/getting-started/updating-data: a Server Function is invoked through a POST ' +
+      'request to the route it is used on.',
   },
   {
     trigger: { kind: 'entry-default-export' },
@@ -1496,6 +1519,10 @@ export function jsxModelAppliesTo(
   const pkg = elementPackage?.(elementName);
   return pkg !== undefined && on.importedFrom.includes(pkg);
 }
+
+/** `'use server'` module exports (Server Functions the framework invokes). */
+export const USE_SERVER_EXPORT_INVOCATIONS: FrameworkInvocation[] =
+  FRAMEWORK_INVOCATIONS.filter((m) => m.trigger.kind === 'use-server-export');
 
 /** Entry-file default-export triggers (the app root component). */
 export const ENTRY_DEFAULT_EXPORT_INVOCATIONS: FrameworkInvocation[] =

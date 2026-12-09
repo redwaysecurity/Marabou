@@ -1,6 +1,9 @@
+import { toReportPath } from '../../util/report-paths.js';
 import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { parse } from '@babel/parser';
 import traverseModule from '@babel/traverse';
+import type { Binding } from '@babel/traverse';
 import type { Node } from '@babel/types';
 import type { Platform } from '../platform.js';
 import { withComponentResolver } from '../framework/invocations.js';
@@ -157,19 +160,31 @@ function calleeName(callee: any): string | undefined {
 // runtime apart. Matched as exact member chains off the conventional param name.
 
 /** `<base>.<chain>` request reads that carry user input. */
-const WEB_SERVER_SOURCES: Array<{ base: string; chain: string[]; taxonomy: string }> = [
+const WEB_SERVER_SOURCES: Array<{ base: string; chain: string[]; taxonomy: string; paramOnly?: boolean }> = [
   // Next.js pages API: handler(req, res).
   { base: 'req', chain: ['query'], taxonomy: 'web-server:request' },
   { base: 'req', chain: ['body'], taxonomy: 'web-server:request' },
   { base: 'req', chain: ['cookies'], taxonomy: 'web-server:request' },
   { base: 'req', chain: ['headers'], taxonomy: 'web-server:request' },
   { base: 'req', chain: ['params'], taxonomy: 'web-server:request' },
+  // The raw request URL of a Node / Express / Connect handler (`createServer((req, res) => …)`,
+  // `new URL(req.url, base).searchParams.get('file')`): path and query as the client sent them.
+  // Tied to a PARAMETER named `req`, like the Fastify fields below.
+  { base: 'req', chain: ['url'], taxonomy: 'web-server:request', paramOnly: true },
+  { base: 'req', chain: ['originalUrl'], taxonomy: 'web-server:request', paramOnly: true },
   // Next.js app router / Remix: the Web `Request`.
   { base: 'request', chain: ['nextUrl', 'searchParams'], taxonomy: 'web-server:request' },
   { base: 'request', chain: ['nextUrl'], taxonomy: 'web-server:request' },
   { base: 'request', chain: ['url'], taxonomy: 'web-server:request' },
   { base: 'request', chain: ['cookies'], taxonomy: 'web-server:request' },
   { base: 'request', chain: ['headers'], taxonomy: 'web-server:request' },
+  // Fastify / Koa-style handlers name the parameter `request`: `(request, reply) => …`.
+  // The Web `Request` has no query/body/params FIELDS, so these are tied to a
+  // FUNCTION PARAMETER called `request` — a module-level `request` object (a
+  // GraphQL client's `request.query` document) is not an HTTP request.
+  { base: 'request', chain: ['query'], taxonomy: 'web-server:request', paramOnly: true },
+  { base: 'request', chain: ['body'], taxonomy: 'web-server:request', paramOnly: true },
+  { base: 'request', chain: ['params'], taxonomy: 'web-server:request', paramOnly: true },
   // Next.js getServerSideProps(context) / getStaticProps.
   { base: 'context', chain: ['query'], taxonomy: 'web-server:request' },
   { base: 'context', chain: ['params'], taxonomy: 'web-server:request' },
@@ -232,6 +247,136 @@ const HANDLER_METHODS = new Set([
   'get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'all', 'use', 'route',
 ]);
 
+/** A function body opening with the `'use server'` directive (a React server action). */
+function hasUseServerDirective(fn: any): boolean {
+  return Array.isArray(fn?.body?.directives) && fn.body.directives.some((d: any) => d?.value?.value === 'use server');
+}
+
+/**
+ * The SERVER HANDLER functions of one file: those whose request parameter is an
+ * HTTP request by construction, in the three shapes the request-derived fixpoint
+ * already trusts (A2/A3) — a route export (`loader`, `GET`, `getServerSideProps`,
+ * …) or a `'use server'` action; the default export of a server-convention file
+ * (`pages/api/*`, `route.ts`, `*.server.*`, …), also behind a wrapper call
+ * (`export default withAuth(handler)`) or `module.exports =`; and a callback
+ * registered through `<app|router|server>.get/post/use/route/…` (Express, Koa,
+ * Fastify, hapi's `{ handler }`), inline or by name.
+ *
+ * The G1 middleware-set rule requires its `req`/`request` base to be a parameter
+ * of one of these ({@link isServerRequestBinding}): a NAME match alone is not a
+ * server context — a client helper may call its argument `request` too, and
+ * then `request.fromDate = …` is a field of a query object, not middleware
+ * enriching an HTTP request.
+ */
+function collectServerHandlerFns(ast: any, fileIsServer: boolean, fileUseServer: boolean): Set<any> {
+  const out = new Set<any>();
+  const isFn = (n: any) =>
+    n?.type === 'ArrowFunctionExpression' || n?.type === 'FunctionExpression' || n?.type === 'FunctionDeclaration';
+  // Named functions, so a handler registered by reference resolves to its body.
+  const named = new Map<string, any>();
+  walkNodes(ast, (n: any) => {
+    if (n?.type === 'FunctionDeclaration' && n.id?.type === 'Identifier') named.set(n.id.name, n);
+    else if (n?.type === 'VariableDeclarator' && n.id?.type === 'Identifier' && isFn(n.init)) named.set(n.id.name, n.init);
+  });
+  const add = (x: any): void => {
+    if (isFn(x)) out.add(x);
+    else if (x?.type === 'Identifier' && named.has(x.name)) out.add(named.get(x.name));
+  };
+  const addHandlerProp = (obj: any): void => {
+    for (const prop of obj?.properties ?? [])
+      if (prop?.type === 'ObjectProperty' && prop.key?.type === 'Identifier' && prop.key.name === 'handler') add(prop.value);
+  };
+  const isModuleExports = (l: any): boolean =>
+    l?.type === 'MemberExpression' &&
+    !l.computed &&
+    l.object?.type === 'Identifier' &&
+    l.object.name === 'module' &&
+    l.property?.type === 'Identifier' &&
+    l.property.name === 'exports';
+  walkNodes(ast, (n: any) => {
+    if (!n || typeof n !== 'object') return;
+    if (isFn(n) && (fileUseServer || hasUseServerDirective(n))) out.add(n);
+    if (n.type === 'ExportNamedDeclaration') {
+      const d = n.declaration;
+      if (d?.type === 'FunctionDeclaration' && d.id?.type === 'Identifier' && ROUTE_EXPORTS.has(d.id.name)) out.add(d);
+      if (d?.type === 'VariableDeclaration')
+        for (const dec of d.declarations ?? [])
+          if (dec.id?.type === 'Identifier' && ROUTE_EXPORTS.has(dec.id.name)) add(dec.init);
+      for (const sp of n.specifiers ?? [])
+        if (sp.type === 'ExportSpecifier' && sp.exported?.type === 'Identifier' && ROUTE_EXPORTS.has(sp.exported.name)) add(sp.local);
+    } else if (n.type === 'ExportDefaultDeclaration' && fileIsServer) {
+      const d = n.declaration;
+      add(d);
+      if (d?.type === 'CallExpression') for (const a of d.arguments ?? []) add(a);
+    } else if (n.type === 'AssignmentExpression' && fileIsServer && isModuleExports(n.left)) {
+      add(n.right);
+      if (n.right?.type === 'CallExpression') for (const a of n.right.arguments ?? []) add(a);
+    } else if (
+      n.type === 'CallExpression' &&
+      n.callee?.type === 'MemberExpression' &&
+      !n.callee.computed &&
+      n.callee.property?.type === 'Identifier' &&
+      HANDLER_METHODS.has(n.callee.property.name)
+    ) {
+      for (const arg of n.arguments ?? []) {
+        if (arg?.type === 'ObjectExpression') addHandlerProp(arg);
+        else if (arg?.type === 'ArrayExpression')
+          for (const el of arg.elements ?? []) {
+            if (el?.type === 'ObjectExpression') addHandlerProp(el);
+            else add(el);
+          }
+        else add(arg);
+      }
+    }
+  });
+  return out;
+}
+
+/**
+ * Whether `binding` is a server handler's request PARAMETER, or a plain alias of
+ * one (`const r = req`, followed to a small depth). Resolved through Babel's
+ * scope, so a shadowing local or a same-named parameter of an ordinary function
+ * does not pass.
+ */
+function isServerRequestBinding(binding: Binding | undefined, handlerFns: Set<any>, depth = 0): boolean {
+  if (!binding || depth > 2) return false;
+  if (binding.kind === 'param') {
+    const fn = binding.path.getFunctionParent()?.node;
+    return fn !== undefined && handlerFns.has(fn);
+  }
+  const bp = binding.path;
+  if (bp.isVariableDeclarator()) {
+    const init: any = bp.node.init;
+    if (init?.type === 'Identifier') return isServerRequestBinding(bp.scope.getBinding(init.name), handlerFns, depth + 1);
+  }
+  return false;
+}
+
+/**
+ * Whether `expr` reads request data OTHER than `<base>.<prop>` — the test that
+ * makes a custom-prop write `X.prop = expr` request-DERIVED. A self-referential
+ * write (`request.fromDate = request.fromDate.replace(…)`, the Babel `?.`
+ * lowering writing a field back where it read it) neither adds nor confirms
+ * taint; a bare `X` passed along is not a field read either. A computed key
+ * whose name the text does not spell counts as another field (it may be one).
+ */
+function readsOtherRequestField(expr: any, prop: string): boolean {
+  let found = false;
+  walkNodes(expr, (n: any) => {
+    if (found) return;
+    if ((n?.type !== 'MemberExpression' && n?.type !== 'OptionalMemberExpression') || n.object?.type !== 'Identifier') return;
+    if (!CONVENTIONAL_REQUEST_BASES.has(n.object.name)) return;
+    const key =
+      !n.computed && n.property?.type === 'Identifier'
+        ? n.property.name
+        : n.property?.type === 'StringLiteral'
+          ? n.property.value
+          : undefined;
+    if (key !== prop) found = true;
+  });
+  return found;
+}
+
 /** Global objects a browser source's base can be nested under (`window.location`). */
 const WEB_GLOBAL_ROOTS = new Set(['window', 'globalThis', 'self']);
 
@@ -252,13 +397,20 @@ function isBrowserBase(obj: any, base: string): boolean {
 }
 
 /** Visit every AST node in a subtree (manual walk — no Babel scope needed). */
-function walkNodes(node: any, visit: (n: any) => void): void {
+function walkNodes(node: any, visit: (n: any, skip: () => void) => void): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     for (const c of node) walkNodes(c, visit);
     return;
   }
-  if (typeof node.type === 'string') visit(node);
+  if (typeof node.type === 'string') {
+    // `skip()` leaves the node's children unvisited (a nested function's body).
+    let skipped = false;
+    visit(node, () => {
+      skipped = true;
+    });
+    if (skipped) return;
+  }
   for (const k in node) {
     if (k === 'loc' || k === 'start' || k === 'end' || k === 'range') continue;
     if (k === 'leadingComments' || k === 'trailingComments') continue;
@@ -306,6 +458,8 @@ export interface DetectSourcesOptions {
    * taxonomy so triage can tell network from user input.
    */
   networkSources?: boolean;
+  /** Opt-in: `localStorage`/`sessionStorage.getItem()` results, returned apart in `storageHits` (never in `hits`). */
+  storageSources?: boolean;
   /**
    * Wrapper method names to locate for the sink-alias mechanism (the union of
    * every advisory's `sinkAliases[].method`). A call `<x>.<method>(...)` in app
@@ -391,11 +545,19 @@ export interface ReturnedSinkHit {
   col: number;
   /** The factory the callee binding was assigned from. */
   factory: string;
-  /** Each argument's location + identifier name (0-based index). */
-  args: { index: number; line: number; col: number; name?: string }[];
+  /** Each argument's location + identifier name (0-based index); `root` is the
+   *  base identifier of a member-chain argument (`req` for `req.body`). */
+  args: { index: number; line: number; col: number; name?: string; root?: string }[];
 }
 
 /** A built-in DOM-XSS sink site (`el.innerHTML = x`, `eval(x)`, …) + its arg. */
+/** The identifier a non-computed member chain is read off (`data` in `data.a.b`); undefined for `this.x`, calls, computed reads. */
+function memberRoot(node: any): string | undefined {
+  let cur = node;
+  while (cur?.type === 'MemberExpression' && !cur.computed) cur = cur.object;
+  return cur?.type === 'Identifier' ? cur.name : undefined;
+}
+
 export interface DomXssHit {
   file: string;
   /** 1-based line/col of the sink expression. */
@@ -403,8 +565,8 @@ export interface DomXssHit {
   col: number;
   /** Human label, e.g. `innerHTML =`, `eval()`, `dangerouslySetInnerHTML`. */
   label: string;
-  /** The tainted argument's location + identifier name. */
-  arg: { line: number; col: number; name?: string };
+  /** The tainted argument's location + identifier name (+ node type, for a nameless argument such as a call). */
+  arg: { line: number; col: number; name?: string; nodeType?: string; /** Root identifier of a member-read argument (`data` in `data.html`). */ rootName?: string };
 }
 
 /** A spec-less REACT-NATIVE sink (the RN analog of the built-in DOM-XSS check):
@@ -413,7 +575,7 @@ export interface DomXssHit {
  *  `DomXssHit` (so it reuses `resolveDomXssSites`) plus a `kind` selecting the
  *  synthetic finding. */
 export interface RnSinkHit extends DomXssHit {
-  kind: 'webview-inject' | 'open-url';
+  kind: 'webview-inject' | 'open-url' | 'web-navigation';
 }
 
 /**
@@ -453,6 +615,12 @@ export interface DetectedSources {
   returnedSinkHits: ReturnedSinkHit[];
   /** Built-in DOM-XSS sink sites (web only): innerHTML/eval/document.write/…. */
   domXssHits: DomXssHit[];
+  /**
+   * Stored-data sources (`localStorage`/`sessionStorage.getItem()`), only with
+   * `storageSources`. Kept OUT of `hits` on purpose: they are a second, lower-trust
+   * tier the taint pass consults only for a sink no ordinary source reaches.
+   */
+  storageHits?: TaintSourceHit[];
   /** Built-in RN sinks (WebView injection / URL open) — spec-less findings. */
   rnSinkHits: RnSinkHit[];
   /**
@@ -491,13 +659,48 @@ const GLOBAL_TRANSPARENT = new Set([
  */
 const CONTAINER_MUTATORS = new Set([
   'push', 'unshift', 'splice', 'fill', 'add', 'set', 'append',
+  // DOM / xmldom: a node (or attribute value) stored into the tree it is handed to.
+  // `doc.documentElement.appendChild(doc.createComment(note))` lands in `doc`, which
+  // is what `serializeToString(doc)` / a sanitizer then receives. Jelly has no DOM
+  // model, and a userland DOM (xmldom) buries the value in a linked list.
+  'appendChild', 'prepend', 'insertBefore', 'replaceChild', 'replaceChildren', 'before', 'after',
+  'insertAdjacentElement', 'insertAdjacentText', 'setAttribute', 'setAttributeNS', 'setAttributeNode',
+]);
+/** Array methods that call their callback with an ELEMENT, and which parameter it is. */
+const ARRAY_CALLBACK_ELEMENT: Record<string, number> = {
+  map: 0, filter: 0, forEach: 0, flatMap: 0, find: 0, findLast: 0, findIndex: 0, findLastIndex: 0, some: 0, every: 0,
+  reduce: 1, reduceRight: 1,
+};
+/** DOM node factories whose RESULT carries their argument(s) — `dom-node-factory`. */
+/** Array methods whose RESULT is built from the callback's RETURN values. */
+const ARRAY_CALLBACK_RESULT = new Set(['map', 'flatMap', 'reduce', 'reduceRight']);
+
+/** DOM properties whose value IS the node's content: reading one off a tainted
+ *  node yields tainted data (`dom-content-read`). DOM-only names on purpose. */
+const DOM_CONTENT_PROPS = new Set([
+  'childNodes', 'firstChild', 'lastChild', 'firstElementChild', 'lastElementChild',
+  'innerHTML', 'outerHTML', 'textContent', 'innerText', 'nodeValue', 'documentElement',
+]);
+
+const DOM_NODE_FACTORIES = new Set([
+  'createComment', 'createTextNode', 'createCDATASection', 'createProcessingInstruction',
+  'createElement', 'createElementNS', 'createAttribute', 'createAttributeNS',
+  // DOMImplementation: the doctype carries its public/system ids, the document
+  // its doctype (`impl.createDocumentType('feed', pub, systemId)` → xmldom).
+  'createDocumentType', 'createDocument', 'createHTMLDocument',
 ]);
 
 /** `Obj.method(x)` whose first argument's taint flows to the result. */
 const MEMBER_TRANSPARENT: Record<string, Set<string>> = {
   JSON: new Set(['parse', 'stringify']),
   Object: new Set(['values', 'entries', 'fromEntries']),
+  // Node streams built from a value: the stream carries what it was built from
+  // (`Readable.fromWeb(file.stream())`, `Readable.from(buffer)`).
+  Readable: new Set(['from', 'fromWeb']),
+  Buffer: new Set(['from', 'concat']),
 };
+/** `path.<fn>(…segments)` — the result is derived from every argument. */
+const PATH_TRANSPARENT = new Set(['resolve', 'join', 'normalize', 'relative', 'basename', 'dirname', 'extname', 'format']);
 /** `new URL(x)` / `new URLSearchParams(x)` — the argument's taint flows to the
  *  object. Jelly models neither, so the URL-parsing chain
  *  `new URL(req.url).searchParams.get('q')` would otherwise break the flow. */
@@ -526,6 +729,51 @@ const BABEL_PLUGINS = [
  * emits: `useNavigate()` (Identifier), `ns.useNavigate()` (MemberExpression), and
  * the compiled interop `(0, _m.useNavigate)()` (SequenceExpression → member).
  */
+/** The identifier a callee chain roots at, through members and intermediate
+ *  calls (`forge.md.sha256.create` → `forge`, `md.update(x).digest` → `md`). */
+function rootIdentifier(callee: any): any | undefined {
+  let root: any = callee;
+  for (;;) {
+    if (root?.type === 'MemberExpression' || root?.type === 'OptionalMemberExpression') root = root.object;
+    else if (root?.type === 'CallExpression' || root?.type === 'OptionalCallExpression') root = root.callee;
+    // `new XMLParser().parse(x)`: the chain roots at the constructor's callee.
+    // Without this the inline form never gets the library-transform bridge while
+    // the declarator form (`const p = new XMLParser(); p.parse(x)`) does — six
+    // corpus apps written this way read `no-path` on a real flow (2026-12-04).
+    else if (root?.type === 'NewExpression') root = root.callee;
+    else break;
+  }
+  return root?.type === 'Identifier' ? root : undefined;
+}
+
+/** `JSON.parse(x)` — the one builtin whose RESULT is a fresh, token-less object
+ *  that Jelly's model cannot be read from (`parse-result-member`). */
+function isJsonParseCall(n: any): boolean {
+  return (
+    n?.type === 'CallExpression' &&
+    n.callee?.type === 'MemberExpression' &&
+    !n.callee.computed &&
+    n.callee.object?.type === 'Identifier' &&
+    n.callee.object.name === 'JSON' &&
+    n.callee.property?.type === 'Identifier' &&
+    n.callee.property.name === 'parse'
+  );
+}
+
+/** A declarator's initialiser without the wrappers that do not change the value. */
+function unwrapInit(n: any): any {
+  while (n && (n.type === 'AwaitExpression' || n.type === 'ParenthesizedExpression' || n.type === 'TSAsExpression' || n.type === 'TSNonNullExpression' || n.type === 'TSSatisfiesExpression'))
+    n = n.type === 'AwaitExpression' ? n.argument : n.expression;
+  return n;
+}
+
+/** Whether a Babel binding is `const x = JSON.parse(…)` (never reassigned). */
+function isParseResultBinding(binding: any): boolean {
+  const bp = binding?.path;
+  if (!bp?.isVariableDeclarator?.() || binding.constantViolations?.length) return false;
+  return isJsonParseCall(unwrapInit(bp.node.init));
+}
+
 function factoryNameOfCallee(callee: any): string | undefined {
   if (!callee) return undefined;
   if (callee.type === 'Identifier') return callee.name;
@@ -534,6 +782,82 @@ function factoryNameOfCallee(callee: any): string | undefined {
   if (callee.type === 'SequenceExpression') {
     const last = callee.expressions[callee.expressions.length - 1];
     return factoryNameOfCallee(last);
+  }
+  return undefined;
+}
+
+/**
+ * The relative module and imported name a binding comes from: an ESM import
+ * specifier (`import { v } from './m'`, `import v from './m'` → `default`) or a
+ * CommonJS destructured require (`const { v } = require('./m')`). Undefined for
+ * a bare (package) specifier or any other binding.
+ */
+function relativeImportOf(binding: any): { specifier: string; importedName: string } | undefined {
+  const bp = binding?.path;
+  if (!bp) return undefined;
+  if (bp.isImportSpecifier() || bp.isImportDefaultSpecifier()) {
+    const decl = bp.parentPath?.node;
+    const spec = decl?.source?.value;
+    if (typeof spec !== 'string' || !spec.startsWith('.')) return undefined;
+    const imported = bp.isImportDefaultSpecifier() ? 'default' : bp.node.imported.type === 'Identifier' ? bp.node.imported.name : bp.node.imported.value;
+    return { specifier: spec, importedName: imported };
+  }
+  if (bp.isVariableDeclarator()) {
+    const init = bp.node.init;
+    const isRequire = init?.type === 'CallExpression' && init.callee.type === 'Identifier' && init.callee.name === 'require' && init.arguments[0]?.type === 'StringLiteral';
+    if (!isRequire) return undefined;
+    const spec = init.arguments[0].value as string;
+    if (!spec.startsWith('.')) return undefined;
+    if (bp.node.id.type === 'ObjectPattern') {
+      for (const prop of bp.node.id.properties) {
+        if (prop.type === 'ObjectProperty' && prop.value.type === 'Identifier' && prop.value.name === binding.identifier.name && prop.key.type === 'Identifier')
+          return { specifier: spec, importedName: prop.key.name };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Of a file's factory bindings, those it exports — export name → factory (ESM and `module.exports = { x }`). */
+function exportedNamesOf(ast: any, factoryBindings: Map<string, string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const st of ast.program?.body ?? []) {
+    if (st.type === 'ExportNamedDeclaration') {
+      if (st.declaration?.type === 'VariableDeclaration') {
+        for (const d of st.declaration.declarations) if (d.id.type === 'Identifier' && factoryBindings.has(d.id.name)) out.set(d.id.name, factoryBindings.get(d.id.name)!);
+      }
+      for (const sp of st.specifiers ?? []) {
+        if (sp.type === 'ExportSpecifier' && factoryBindings.has(sp.local.name)) out.set(sp.exported.type === 'Identifier' ? sp.exported.name : sp.exported.value, factoryBindings.get(sp.local.name)!);
+      }
+    } else if (st.type === 'ExportDefaultDeclaration' && st.declaration.type === 'Identifier' && factoryBindings.has(st.declaration.name)) {
+      out.set('default', factoryBindings.get(st.declaration.name)!);
+    } else if (st.type === 'ExpressionStatement' && st.expression.type === 'AssignmentExpression') {
+      // module.exports = { x } / module.exports.x = x / exports.x = x
+      const { left, right } = st.expression;
+      const isModuleExports = left.type === 'MemberExpression' && !left.computed && left.object.type === 'Identifier' && left.object.name === 'module' && left.property.type === 'Identifier' && left.property.name === 'exports';
+      if (isModuleExports && right.type === 'ObjectExpression') {
+        for (const prop of right.properties) {
+          if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier' && prop.value.type === 'Identifier' && factoryBindings.has(prop.value.name)) out.set(prop.key.name, factoryBindings.get(prop.value.name)!);
+        }
+      } else if (left.type === 'MemberExpression' && !left.computed && left.property.type === 'Identifier' && right.type === 'Identifier' && factoryBindings.has(right.name)) {
+        const obj = left.object;
+        const onExports = (obj.type === 'Identifier' && obj.name === 'exports') || (obj.type === 'MemberExpression' && obj.object.type === 'Identifier' && obj.object.name === 'module');
+        if (onExports) out.set(left.property.name, factoryBindings.get(right.name)!);
+      }
+    }
+  }
+  return out;
+}
+
+/** The exporting module of a relative specifier, among the files whose exports were recorded. */
+function resolveRelativeModule<T>(fromDir: string, specifier: string, known: Map<string, T>): T | undefined {
+  const base = path.resolve(fromDir, specifier);
+  const candidates = [base, ...['.js', '.ts', '.tsx', '.jsx', '.mjs', '.cjs'].map((e) => base + e), ...['index.js', 'index.ts', 'index.tsx', 'index.jsx'].map((i) => path.join(base, i))];
+  // `./util.js` written for `util.ts` (TS ESM style).
+  if (/\.js$/.test(base)) candidates.push(base.replace(/\.js$/, '.ts'), base.replace(/\.js$/, '.tsx'));
+  for (const c of candidates) {
+    const hit = known.get(c);
+    if (hit) return hit;
   }
   return undefined;
 }
@@ -620,7 +944,20 @@ export async function detectSources(
   const promiseBridges: PromiseValueBridge[] = [];
   const sinkAliasHits: SinkAliasHit[] = [];
   const returnedSinkHits: ReturnedSinkHit[] = [];
+  // A factory-returned callable crosses files: `export const validate =
+  // ajv.compile(schema)` in one module, `validate(req.body)` in another. Each file
+  // records the factory bindings it EXPORTS and the calls of bindings it IMPORTS
+  // from a relative module; the two are joined after the loop, when every file's
+  // exports are known. `module.exports = { x }` / `const { x } = require('./m')`
+  // count as exports and imports too.
+  const exportedFactories = new Map<string, Map<string, string>>(); // abs file → export name → factory
+  const importedFactoryCalls: { file: string; importedName: string; specifier: string; line: number; col: number; args: ReturnedSinkHit['args'] }[] = [];
   const domXssHits: DomXssHit[] = [];
+  const storageHits: TaintSourceHit[] = [];
+  // Literal-key storage accesses, matched across files after the loop (`storage-key` bridge).
+  type StorageAccess = { store: string; key: string; ref: EndpointRef; file: string; line: number };
+  const storageWrites: StorageAccess[] = [];
+  const storageReads: StorageAccess[] = [];
   const rnSinkHits: RnSinkHit[] = [];
   const pipeSinkCalls: { file: string; line: number }[] = [];
   const skippedFiles: string[] = [];
@@ -875,6 +1212,32 @@ export async function detectSources(
       });
     };
 
+    // Anchor the RESULT var of every method call on a binding (`formData.get('x')`,
+    // `request.json()`): a property read on a var with no tokens creates no flow
+    // edge, so the binding itself may be absent from the graph while the call result
+    // is present and flows onward.
+    const pushMemberCallsOn = (body: any, name: string, taxonomy: string, label: string) => {
+      const seen = new Set<string>();
+      walkNodes(body, (n: any) => {
+        if (n.type !== 'CallExpression' && n.type !== 'OptionalCallExpression') return;
+        const callee = n.callee;
+        if (!n.loc || (callee?.type !== 'MemberExpression' && callee?.type !== 'OptionalMemberExpression')) return;
+        if (callee.object?.type !== 'Identifier' || callee.object.name !== name) return;
+        const key = `${n.loc.start.line}:${n.loc.start.column}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const member = !callee.computed && callee.property?.type === 'Identifier' ? callee.property.name : '[…]';
+        hits.push({
+          label: `${label}.${member}()`,
+          taxonomy,
+          file,
+          line: n.loc.start.line,
+          col: n.loc.start.column + 1,
+          anchor: 'call',
+        });
+      });
+    };
+
     const pushHandlerParam = (fn: any, taxonomy: string, label: string) => {
       const param = fn.params?.[0];
       if (!param) return;
@@ -1018,9 +1381,7 @@ export async function detectSources(
     // `'use server'` directive so a generic `params`/`formData` var elsewhere is
     // not a false source. Handles destructured (`{ request, params }`) and
     // positional (`formData`/`request`) params.
-    const hasUseServer = (fn: any): boolean =>
-      Array.isArray(fn?.body?.directives) &&
-      fn.body.directives.some((d: any) => d?.value?.value === 'use server');
+    const hasUseServer = hasUseServerDirective;
     const pushRouteParams = (name: string | undefined, fn: any) => {
       const isServerAction = hasUseServer(fn) || fileUseServer;
       const isServerFn = (name !== undefined && ROUTE_EXPORTS.has(name)) || isServerAction;
@@ -1044,6 +1405,17 @@ export async function detectSources(
             col: param.loc.start.column + 1,
             name: param.name,
           });
+          // The framework calls this function, not the app, so Jelly materializes a
+          // var for the param ONLY when a use creates a flow edge (`f(formData)`);
+          // a param whose uses are all reads (`formData.get('x')`) has none and the
+          // source above stays unresolved. Anchor the uses themselves: the result of
+          // every accessor/method call on the param and of every call taking it as
+          // a direct argument (same reasoning as `pushDirectArgCalls`). Additive and
+          // runtime-scoped (server), so a stray anchor cannot reach a client sink.
+          if (fn.body) {
+            pushDirectArgCalls(fn.body, param.name, 'web-server:request', `${who}()`);
+            pushMemberCallsOn(fn.body, param.name, 'web-server:request', `${who}() ${param.name}`);
+          }
         } else if (param?.type === 'ObjectPattern') {
           for (const prop of param.properties) {
             if (
@@ -1380,6 +1752,12 @@ export async function detectSources(
       const deriveKind = (initRaw: any): { kind: 'value' | 'object'; root?: string } | undefined => {
         const init = peelCoercion(unwrap(initRaw));
         if (!init) return undefined;
+        // `formData.get('x') || ''` / `?? ''`: a default fallback is taint-transparent
+        // — the binding holds the user's value whenever one was sent. The Server
+        // Action corpus case (`String(formData.get('message') || '')`) derived
+        // nothing because the coercion peel stopped at the LogicalExpression (T5).
+        if (init.type === 'LogicalExpression' && (init.operator === '||' || init.operator === '??'))
+          return deriveKind(init.left) ?? deriveKind(init.right);
         if (init.type === 'Identifier')
           return tainted.has(init.name) ? { kind: 'object', root: init.name } : undefined;
         const ch = chainInfo(init);
@@ -1575,31 +1953,33 @@ export async function detectSources(
     // G1: custom properties ASSIGNED onto a request object from request-derived
     // data (`req.command = req.body` in a middleware). Express threads the same
     // request through the chain, so a later `req.command` read — often in another
-    // handler — is user input. Collected before the request-derived fixpoint (which
-    // treats `req.<assignedProp>` as a known field) and the Pass-2 read anchoring.
+    // handler — is user input. Two guards keep a client helper's argument that
+    // happens to be called `request` out: the base must be a SERVER HANDLER's
+    // request parameter (`collectServerHandlerFns`), and the right-hand side must
+    // read some OTHER request field — `request.fromDate = request.fromDate
+    // .replace(…)` neither adds nor confirms taint. Collected before the
+    // request-derived fixpoint (which treats `req.<assignedProp>` as a known
+    // field) and the Pass-2 read anchoring.
     const assignedReqProps = new Set<string>();
+    const serverHandlerFns = web ? collectServerHandlerFns(ast, fileIsServer, fileUseServer) : new Set<any>();
     if (web) {
-      const refsReqBase = (n: any): boolean => {
-        let found = false;
-        walkNodes(n, (x: any) => {
-          if (x?.type === 'Identifier' && CONVENTIONAL_REQUEST_BASES.has(x.name)) found = true;
-        });
-        return found;
-      };
-      walkNodes(ast, (n: any) => {
-        if (n?.type !== 'AssignmentExpression') return;
-        const lhs = n.left;
-        if (
-          lhs?.type === 'MemberExpression' &&
-          !lhs.computed &&
-          lhs.property?.type === 'Identifier' &&
-          lhs.object?.type === 'Identifier' &&
-          CONVENTIONAL_REQUEST_BASES.has(lhs.object.name) &&
-          !REQUEST_FIELDS.has(lhs.property.name) && // a custom prop, not a builtin field
-          n.right &&
-          refsReqBase(n.right) // RHS is request-derived (not `req.startTime = Date.now()`)
-        )
+      traverse(ast, {
+        AssignmentExpression(p) {
+          const lhs: any = p.node.left;
+          if (
+            lhs?.type !== 'MemberExpression' ||
+            lhs.computed ||
+            lhs.property?.type !== 'Identifier' ||
+            lhs.object?.type !== 'Identifier' ||
+            !CONVENTIONAL_REQUEST_BASES.has(lhs.object.name) ||
+            REQUEST_FIELDS.has(lhs.property.name) || // a builtin field, not a custom prop
+            !p.node.right
+          )
+            return;
+          if (!isServerRequestBinding(p.scope.getBinding(lhs.object.name), serverHandlerFns)) return;
+          if (!readsOtherRequestField(p.node.right, lhs.property.name)) return; // not `req.startTime = Date.now()`, not self
           assignedReqProps.add(lhs.property.name);
+        },
       });
     }
 
@@ -1707,7 +2087,8 @@ export async function detectSources(
         // `const x = <factory>()` where factory ∈ returnedSinks: track x as a
         // factory-returned callable so its calls become sinks.
         if (opts.returnedSinkFactories?.size && p.node.id.type === 'Identifier') {
-          const init = p.node.init;
+          // `const v = factory()` and `const v = await factory()` (compileAsync).
+          const init = p.node.init?.type === 'AwaitExpression' ? p.node.init.argument : p.node.init;
           if (init?.type === 'CallExpression') {
             const fac = factoryNameOfCallee(init.callee);
             if (fac && opts.returnedSinkFactories.has(fac)) factoryBindings.set(p.node.id.name, fac);
@@ -1829,6 +2210,7 @@ export async function detectSources(
           // Server (Next.js/Remix route handlers): req.query / request.nextUrl.searchParams …
           for (const src of WEB_SERVER_SOURCES) {
             if (!matchesChain(p.node, src.base, src.chain)) continue;
+            if (src.paramOnly && p.scope.getBinding(src.base)?.kind !== 'param') continue;
             const loc = p.node.loc;
             if (loc)
               hits.push({
@@ -1841,14 +2223,16 @@ export async function detectSources(
             return;
           }
           // G1: a READ of a custom request property set from request data in a
-          // middleware (`req.command`). Skip the assignment's own LHS target.
+          // middleware (`req.command`), off a server handler's request parameter.
+          // Skip the assignment's own LHS target.
           if (
             !p.node.computed &&
             p.node.property.type === 'Identifier' &&
             p.node.object.type === 'Identifier' &&
             WEB_SERVER_REQUEST_RECEIVERS.has(p.node.object.name) &&
             assignedReqProps.has(p.node.property.name) &&
-            !(p.parent?.type === 'AssignmentExpression' && p.parent.left === p.node)
+            !(p.parent?.type === 'AssignmentExpression' && p.parent.left === p.node) &&
+            isServerRequestBinding(p.scope.getBinding(p.node.object.name), serverHandlerFns)
           ) {
             const loc = p.node.loc;
             if (loc)
@@ -1898,21 +2282,37 @@ export async function detectSources(
 
         // `nav(arg)` where `nav` was bound from a returnedSinks factory: record the
         // call's args as a candidate sink (the engine anchors the tainted one).
+        const callArgs = () =>
+          p.node.arguments
+            .map((a: any, i: number) => {
+              if (!a?.loc) return null;
+              // A member read (`validate(req.body)`) has no var of its own: carry
+              // the chain's ROOT identifier so the resolver can anchor on it, the
+              // way the spec-match resolver roots member arguments.
+              let root: any = a;
+              while (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression')) root = root.object;
+              return {
+                index: i,
+                line: a.loc.start.line,
+                col: a.loc.start.column + 1,
+                name: a.type === 'Identifier' ? a.name : undefined,
+                ...(root !== a && root?.type === 'Identifier' ? { root: root.name } : {}),
+              };
+            })
+            .filter((x: unknown): x is { index: number; line: number; col: number; name?: string; root?: string } => x !== null);
         if (callee.type === 'Identifier' && factoryBindings.has(callee.name) && p.node.loc) {
-          const args = p.node.arguments
-            .map((a: any, i: number) =>
-              a?.loc
-                ? { index: i, line: a.loc.start.line, col: a.loc.start.column + 1, name: a.type === 'Identifier' ? a.name : undefined }
-                : null,
-            )
-            .filter((x: unknown): x is { index: number; line: number; col: number; name?: string } => x !== null);
           returnedSinkHits.push({
             file,
             line: p.node.loc.start.line,
             col: p.node.loc.start.column + 1,
             factory: factoryBindings.get(callee.name)!,
-            args,
+            args: callArgs(),
           });
+        } else if (opts.returnedSinkFactories?.size && callee.type === 'Identifier' && p.node.loc) {
+          // A call of a binding IMPORTED from a relative module: joined with that
+          // module's exported factory bindings after the loop.
+          const imp = relativeImportOf(p.scope.getBinding(callee.name));
+          if (imp) importedFactoryCalls.push({ file, importedName: imp.importedName, specifier: imp.specifier, line: p.node.loc.start.line, col: p.node.loc.start.column + 1, args: callArgs() });
         }
 
         const isMember =
@@ -2001,6 +2401,13 @@ export async function detectSources(
               const fn = resolveHandler(cb);
               if (fn) pushHandlerParamProperty(fn, 'web-client:message', 'message event', [['data']]);
             }
+            // Service worker: `self.addEventListener('fetch', (event) => … event.request …)`.
+            // The intercepted request (its URL, headers, body) is whatever a page —
+            // or a link an attacker made the user follow — asked for.
+            if (evt?.type === 'StringLiteral' && evt.value === 'fetch' && cb) {
+              const fn = resolveHandler(cb);
+              if (fn) pushHandlerParamProperty(fn, 'web-client:sw-fetch', 'service worker fetch event', [['request', 'url'], ['request']]);
+            }
           }
           // H8: Node WebSocket / stream `<x>.on('message'|'data', cb)` — the callback's
           // FIRST param is the untrusted payload (a WS message, a stream chunk). The
@@ -2012,6 +2419,55 @@ export async function detectSources(
             if (evt?.type === 'StringLiteral' && (evt.value === 'message' || evt.value === 'data')) {
               const fn = resolveHandler(cb);
               if (fn) pushHandlerParam(fn, 'web-server:request', `${evt.value} event`);
+            }
+          }
+          // Web storage: `localStorage` / `sessionStorage` `.getItem(k)` / `.setItem(k, v)`,
+          // also through `window.` / `globalThis.` / `self.`.
+          if (method === 'getItem' || method === 'setItem') {
+            const o: any = (p.node.callee as any).object;
+            const store =
+              o?.type === 'Identifier'
+                ? o.name
+                : o?.type === 'MemberExpression' && !o.computed && o.property?.type === 'Identifier' &&
+                    o.object?.type === 'Identifier' && ['window', 'globalThis', 'self'].includes(o.object.name)
+                  ? o.property.name
+                  : undefined;
+            const loc = p.node.loc;
+            if ((store === 'localStorage' || store === 'sessionStorage') && loc && !p.scope.hasBinding(store)) {
+              // The key, when it is a literal: the only case a write and a read can be matched.
+              const k: any = p.node.arguments[0];
+              const key =
+                k?.type === 'StringLiteral'
+                  ? k.value
+                  : k?.type === 'TemplateLiteral' && k.expressions.length === 0
+                    ? k.quasis[0]?.value.cooked
+                    : undefined;
+              const refOf = (n: any): EndpointRef => ({
+                file,
+                line: n.loc.start.line,
+                col: n.loc.start.column + 1,
+                ...(n.type === 'Identifier' ? { name: n.name } : {}),
+                nodeType: n.type,
+              });
+              if (method === 'getItem') {
+                // A stored-tier SOURCE (opt-in): second-order input, review level.
+                if (opts.storageSources)
+                  storageHits.push({
+                    label: `${store}.getItem() (stored, lower trust)`,
+                    taxonomy: 'web-client:storage',
+                    file,
+                    line: loc.start.line,
+                    col: loc.start.column + 1,
+                    // The value IS the call's result: anchor there, so a sink that takes the
+                    // call directly (`el.innerHTML = localStorage.getItem('k')`) is the same variable.
+                    anchor: 'call',
+                  });
+                if (typeof key === 'string') storageReads.push({ store, key, ref: refOf(p.node), file, line: loc.start.line });
+              } else {
+                const v: any = p.node.arguments[1];
+                if (typeof key === 'string' && v?.loc && v.type !== 'SpreadElement')
+                  storageWrites.push({ store, key, ref: refOf(v), file, line: loc.start.line });
+              }
             }
           }
           // Server request body: `await request.json()` / `.text()` / `.formData()`.
@@ -2212,7 +2668,8 @@ export async function detectSources(
           arg: {
             line: argNode.loc.start.line,
             col: argNode.loc.start.column + 1,
-            ...(argNode.type === 'Identifier' ? { name: argNode.name } : {}),
+            ...(argNode.type === 'Identifier' ? { name: argNode.name } : { nodeType: argNode.type }),
+            ...(argNode.type === 'MemberExpression' && memberRoot(argNode) ? { rootName: memberRoot(argNode)! } : {}),
           },
         });
       };
@@ -2272,6 +2729,17 @@ export async function detectSources(
     // Pass 2c (web): built-in DOM-XSS sink sites — a source reaching one of these
     // is reflected/DOM XSS, independent of any CVE'd package (a spec-less finding).
     if (web) {
+      const pushWebNav = (sinkNode: any, label: string, argNode: any) => {
+        if (!sinkNode?.loc || !argNode?.loc) return;
+        rnSinkHits.push({
+          kind: 'web-navigation',
+          file,
+          line: sinkNode.loc.start.line,
+          col: sinkNode.loc.start.column + 1,
+          label,
+          arg: { line: argNode.loc.start.line, col: argNode.loc.start.column + 1, ...(argNode.type === 'Identifier' ? { name: argNode.name } : {}) },
+        });
+      };
       const pushDomXss = (sinkNode: any, label: string, argNode: any) => {
         if (!sinkNode?.loc || !argNode?.loc) return;
         domXssHits.push({
@@ -2282,7 +2750,8 @@ export async function detectSources(
           arg: {
             line: argNode.loc.start.line,
             col: argNode.loc.start.column + 1,
-            ...(argNode.type === 'Identifier' ? { name: argNode.name } : {}),
+            ...(argNode.type === 'Identifier' ? { name: argNode.name } : { nodeType: argNode.type }),
+            ...(argNode.type === 'MemberExpression' && memberRoot(argNode) ? { rootName: memberRoot(argNode)! } : {}),
           },
         });
       };
@@ -2290,6 +2759,31 @@ export async function detectSources(
         // el.innerHTML = x / el.outerHTML = x
         AssignmentExpression(p) {
           const n = p.node;
+          // Worker: `self.onmessage = (event) => …` / `onmessage = …` — the message's
+          // `event.data` is what the page (or another context) posted.
+          {
+            const l: any = n.left;
+            const isOnMessage =
+              (l.type === 'Identifier' && l.name === 'onmessage') ||
+              (l.type === 'MemberExpression' && !l.computed && l.property?.type === 'Identifier' && l.property.name === 'onmessage' &&
+                l.object?.type === 'Identifier' && (l.object.name === 'self' || l.object.name === 'globalThis'));
+            if (n.operator === '=' && isOnMessage) {
+              const fn = resolveHandler(n.right);
+              if (fn) pushHandlerParamProperty(fn, 'web-client:message', 'worker message event', [['data']]);
+            }
+          }
+          // Navigation: `location = x`, `location.href = x`, `window.location.href = x`,
+          // `document.location = x`. A separate finding class (MARABOU-DOM-NAVIGATION):
+          // an open redirect / javascript: URL, not HTML injection.
+          {
+            const l: any = n.left;
+            const isLocation = (o: any): boolean =>
+              (o?.type === 'Identifier' && o.name === 'location') ||
+              (o?.type === 'MemberExpression' && !o.computed && o.property?.type === 'Identifier' && o.property.name === 'location' &&
+                o.object?.type === 'Identifier' && (o.object.name === 'window' || o.object.name === 'document' || o.object.name === 'self' || o.object.name === 'globalThis' || o.object.name === 'top' || o.object.name === 'parent'));
+            if (n.operator === '=' && (isLocation(l) || (l.type === 'MemberExpression' && !l.computed && l.property?.type === 'Identifier' && l.property.name === 'href' && isLocation(l.object))))
+              pushWebNav(n, isLocation(l) ? 'location =' : 'location.href =', n.right);
+          }
           if (n.operator !== '=' || n.left.type !== 'MemberExpression' || n.left.computed) return;
           if (n.left.property.type === 'Identifier' && DOM_HTML_SINK_PROPS.has(n.left.property.name))
             pushDomXss(n, `${n.left.property.name} =`, n.right);
@@ -2312,6 +2806,11 @@ export async function detectSources(
             if ((m === 'write' || m === 'writeln') && c.object.type === 'Identifier' && c.object.name === 'document')
               pushDomXss(p.node, `document.${m}()`, p.node.arguments[0]);
             else if (m === 'insertAdjacentHTML') pushDomXss(p.node, 'insertAdjacentHTML()', p.node.arguments[1]);
+            // location.assign(x) / location.replace(x) / window.open(x)
+            else if ((m === 'assign' || m === 'replace') && ((c.object.type === 'Identifier' && c.object.name === 'location') ||
+              (c.object.type === 'MemberExpression' && !c.object.computed && c.object.property.type === 'Identifier' && c.object.property.name === 'location')))
+              pushWebNav(p.node, `location.${m}()`, p.node.arguments[0]);
+            else if (m === 'open' && c.object.type === 'Identifier' && c.object.name === 'window') pushWebNav(p.node, 'window.open()', p.node.arguments[0]);
           }
         },
         // new Function(x)
@@ -2384,7 +2883,7 @@ export async function detectSources(
             )
               middlewareModuleBindings.add(s.local.name);
       });
-      const pushNet = (node: any, label: string, name?: string) => {
+      const pushNet = (node: any, label: string, name?: string, exactNode = false) => {
         if (!node.loc) return;
         hits.push({
           label,
@@ -2393,7 +2892,96 @@ export async function detectSources(
           line: node.loc.start.line,
           col: node.loc.start.column + 1,
           ...(name ? { name } : {}),
+          ...(exactNode && !name ? { nodeType: node.type } : {}),
         });
+      };
+      const XHR_BODY_PROPS = new Set(['responseText', 'response', 'responseXML']);
+      // Bindings holding an XMLHttpRequest (collected in a first walk: a handler is
+      // usually attached, and reads the response, after the declaration).
+      const xhrVars = new Set<string>();
+      walkNodes(ast, (n: any) => {
+        const isNew = (x: any) => x?.type === 'NewExpression' && x.callee?.type === 'Identifier' && x.callee.name === 'XMLHttpRequest';
+        if (n.type === 'VariableDeclarator' && n.id?.type === 'Identifier' && isNew(n.init)) xhrVars.add(n.id.name);
+        if (n.type === 'AssignmentExpression' && n.left?.type === 'Identifier' && isNew(n.right)) xhrVars.add(n.left.name);
+      });
+      /** Is this path inside a function attached to an XHR binding (`xhr.onload = fn`, `xhr.addEventListener('load', fn)`)? */
+      const inXhrHandler = (p: any): boolean => {
+        const fnPath = p.findParent((x: any) => x.isFunctionExpression() || x.isArrowFunctionExpression() || x.isFunctionDeclaration());
+        if (!fnPath) return false;
+        const par: any = fnPath.parent;
+        const onXhr = (m: any) => m?.type === 'MemberExpression' && m.object?.type === 'Identifier' && xhrVars.has(m.object.name);
+        if (par?.type === 'AssignmentExpression' && par.right === fnPath.node && onXhr(par.left)) return true;
+        if (par?.type === 'CallExpression' && par.arguments.includes(fnPath.node) && onXhr(par.callee) && par.callee.property?.name === 'addEventListener') return true;
+        return false;
+      };
+      const WRAPPERS = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression']);
+      /** The nearest ancestor that is not a value-preserving wrapper, with the child it holds. */
+      const outOfWrappers = (p: any): { parentPath: any; child: any } => {
+        let cur = p;
+        while (cur.parentPath && WRAPPERS.has(cur.parentPath.node.type)) cur = cur.parentPath;
+        return { parentPath: cur.parentPath, child: cur.node };
+      };
+      /** `valuePath` evaluates to the body itself: anchor on what receives it. */
+      const bodyValue = (valuePath: any, label: string): void => {
+        const { parentPath, child } = outOfWrappers(valuePath);
+        const par: any = parentPath?.node;
+        const bindPattern = (id: any): boolean => {
+          if (id?.type === 'Identifier') {
+            pushNet(id, `${label} → '${id.name}'`, id.name);
+            return true;
+          }
+          if (id?.type === 'ObjectPattern') {
+            for (const prop of id.properties) {
+              const v = prop.type === 'ObjectProperty' ? prop.value : prop.type === 'RestElement' ? prop.argument : undefined;
+              const target = v?.type === 'AssignmentPattern' ? v.left : v;
+              if (target?.type === 'Identifier') pushNet(target, `${label} → '${target.name}'`, target.name);
+            }
+            return true;
+          }
+          if (id?.type === 'ArrayPattern') {
+            for (const el of id.elements) {
+              const target = el?.type === 'AssignmentPattern' ? el.left : el?.type === 'RestElement' ? el.argument : el;
+              if (target?.type === 'Identifier') pushNet(target, `${label} → '${target.name}'`, target.name);
+            }
+            return true;
+          }
+          return false;
+        };
+        if (par?.type === 'VariableDeclarator' && par.init === child && bindPattern(par.id)) return;
+        if (par?.type === 'AssignmentExpression' && par.right === child && bindPattern(par.left)) return;
+        // Used in place (`sink(await res.text())`): the awaited expression is the value.
+        pushNet(valuePath.node, label, undefined, true);
+      };
+      /** `promisePath` evaluates to a promise of the body: follow it to where the value comes out. */
+      const promiseValue = (promisePath: any, label: string, depth: number): void => {
+        if (depth > 4) return;
+        const { parentPath, child } = outOfWrappers(promisePath);
+        const par: any = parentPath?.node;
+        if (!par) return;
+        // await <promise>
+        if (par.type === 'AwaitExpression') return bodyValue(parentPath, label);
+        // <promise>.then(cb) — cb's first parameter is the body.
+        if (par.type === 'MemberExpression' && par.object === child && !par.computed && par.property?.type === 'Identifier' && par.property.name === 'then') {
+          const call: any = parentPath.parentPath;
+          if (call?.node?.type === 'CallExpression' && call.node.callee === par) {
+            const fn = resolveHandler(call.node.arguments[0]);
+            if (fn) pushHandlerParam(fn, 'react-native:network', label);
+          }
+          return;
+        }
+        // Returned from a `.then` callback: `fetch(u).then((r) => r.json())` — the
+        // promise that `.then(...)` call returns carries the same body.
+        let fnPath: any;
+        if ((par.type === 'ArrowFunctionExpression' && par.body === child) || par.type === 'ReturnStatement')
+          fnPath = par.type === 'ReturnStatement' ? parentPath.getFunctionParent() : parentPath;
+        if (!fnPath) return;
+        const outer: any = fnPath.parentPath;
+        const oc: any = outer?.node;
+        if (
+          oc?.type === 'CallExpression' && oc.arguments[0] === fnPath.node &&
+          oc.callee?.type === 'MemberExpression' && !oc.callee.computed && oc.callee.property?.type === 'Identifier' && oc.callee.property.name === 'then'
+        )
+          promiseValue(outer, label, depth + 1);
       };
       traverse(ast, {
         // fetch(url).json() / res.text() / … — the body-read result is untrusted.
@@ -2404,10 +2992,33 @@ export async function detectSources(
             !callee.computed &&
             callee.property.type === 'Identifier' &&
             NETWORK_BODY_METHODS.has(callee.property.name) &&
+            // A body READ takes no argument (`res.json()`, `r.text()`). With one it is
+            // a response WRITE — `res.status(200).json(data)`, `Response.json(data)`,
+            // `reply.json(x)` — which was labelled a network source in every server
+            // case (2026-12-07 coverage round): never input, only noise.
+            p.node.arguments.length === 0 &&
             // Not an express/body-parser middleware factory (`express.text()`).
             !(callee.object.type === 'Identifier' && middlewareModuleBindings.has(callee.object.name))
           )
-            pushNet(p.node, `response.${callee.property.name}() (network)`);
+          {
+            const label = `response.${callee.property.name}() (network)`;
+            // The call itself yields a PROMISE; kept as a fallback anchor.
+            pushNet(p.node, label);
+            // The body is where the promise is CONSUMED: the awaited value, or the
+            // parameter of the `.then` callback that receives it. Anchoring only on
+            // the call left every fetch flow dead at the `await` — Jelly has no
+            // promise object for an unresolved call, so no edge leaves its result.
+            promiseValue(p, label, 0);
+          }
+        },
+        // XMLHttpRequest: `xhr.responseText` / `.response` / `.responseXML`, read off a
+        // binding initialised with `new XMLHttpRequest()`, off `this` inside one of its
+        // handlers, or off the handler's `event.target`.
+        NewExpression(p) {
+          if (p.node.callee.type !== 'Identifier' || p.node.callee.name !== 'XMLHttpRequest') return;
+          const parent: any = p.parent;
+          if (parent?.type === 'VariableDeclarator' && parent.id?.type === 'Identifier') xhrVars.add(parent.id.name);
+          else if (parent?.type === 'AssignmentExpression' && parent.left?.type === 'Identifier') xhrVars.add(parent.left.name);
         },
         VariableDeclarator(p) {
           const init = p.node.init;
@@ -2432,6 +3043,18 @@ export async function detectSources(
         },
         // (await axios.get(u)).data / res.data (res = a response var) — the body.
         MemberExpression(p) {
+          if (!p.node.computed && p.node.property.type === 'Identifier' && XHR_BODY_PROPS.has(p.node.property.name)) {
+            const o: any = p.node.object;
+            const prop = p.node.property.name;
+            if (o.type === 'Identifier' && xhrVars.has(o.name)) pushNet(p.node, `xhr.${prop} (network)`, undefined, true);
+            else if (o.type === 'ThisExpression' && inXhrHandler(p)) pushNet(p.node, `xhr.${prop} (network)`, undefined, true);
+            else if (
+              o.type === 'MemberExpression' && !o.computed && o.property?.type === 'Identifier' &&
+              (o.property.name === 'target' || o.property.name === 'currentTarget') && o.object?.type === 'Identifier' && inXhrHandler(p)
+            )
+              pushNet(p.node, `xhr.${prop} (network)`, undefined, true);
+            return;
+          }
           if (p.node.computed || p.node.property.type !== 'Identifier' || p.node.property.name !== 'data') return;
           const obj = p.node.object;
           if (isHttpCall(obj) || (obj.type === 'Identifier' && responseVars.has(obj.name)))
@@ -2501,7 +3124,28 @@ export async function detectSources(
       line: node.loc.start.line,
       col: node.loc.start.column + 1,
       name: node.type === 'Identifier' ? node.name : undefined,
+      nodeType: node.type,
     });
+    /**
+     * The endpoints an operand of a string-building expression contributes: itself,
+     * and — for a FIELD read (`frame.file`, `opts.user.name`, also behind `x || d`) —
+     * every object along the chain. A field of a tainted object is tainted, and Jelly
+     * gives the read no edge from an object it has no tokens for (a parsed body, a
+     * function parameter), so the read alone bridges nothing.
+     */
+    const operandEndpoints = (node: any): EndpointRef[] => {
+      const out: EndpointRef[] = [ep(node)];
+      let cur: any = node;
+      if (cur?.type === 'LogicalExpression' && cur.left?.loc) {
+        out.push(ep(cur.left));
+        cur = cur.left;
+      }
+      while ((cur?.type === 'MemberExpression' || cur?.type === 'OptionalMemberExpression') && !cur.computed) {
+        cur = cur.object;
+        if (cur?.loc && (cur.type === 'Identifier' || cur.type === 'MemberExpression' || cur.type === 'OptionalMemberExpression')) out.push(ep(cur));
+      }
+      return out;
+    };
     const span = (node: any): NodeSpan | undefined =>
       node?.loc
         ? {
@@ -2523,10 +3167,73 @@ export async function detectSources(
           if (typeof src !== 'string' || !vulnPkgs.has(src)) return;
           for (const sp of p.node.specifiers) importedVulnPkg.set(sp.local.name, src);
         },
+        // `const forge = require('node-forge')` / `const { X } = require('pkg')`.
+        VariableDeclarator(p) {
+          const init: any = unwrapInit(p.node.init);
+          const isRequire = init?.type === 'CallExpression' && init.callee?.type === 'Identifier' && init.callee.name === 'require' && init.arguments?.[0]?.type === 'StringLiteral';
+          if (!isRequire || !vulnPkgs.has(init.arguments[0].value)) return;
+          const src = init.arguments[0].value as string;
+          const id: any = p.node.id;
+          if (id.type === 'Identifier') importedVulnPkg.set(id.name, src);
+          else if (id.type === 'ObjectPattern') for (const pr of id.properties) if (pr.type === 'ObjectProperty' && pr.value?.type === 'Identifier') importedVulnPkg.set(pr.value.name, src);
+        },
       });
+      // INSTANCES of the vulnerable library: `const parser = new XMLParser(…)`,
+      // `const md = forge.md.sha256.create()`, `const impl = new DOMImplementation()`
+      // — a binding whose initialiser is a construction or call rooted at the
+      // import (or at another such instance; iterated to a fixpoint over the
+      // file's declarators). A method call on one is the library's own code
+      // transforming the app's data, the same situation as a call rooted at the
+      // import — `parser.parse(xml)` is `forge.util.decode64(x)` behind a receiver.
+      if (importedVulnPkg.size) {
+        for (let grew = true; grew; ) {
+          grew = false;
+          traverse(ast, {
+            VariableDeclarator(p) {
+              const id: any = p.node.id;
+              if (id.type !== 'Identifier' || importedVulnPkg.has(id.name)) return;
+              const init: any = unwrapInit(p.node.init);
+              if (!init || (init.type !== 'NewExpression' && init.type !== 'CallExpression')) return;
+              const root = rootIdentifier(init.callee);
+              const src = root && importedVulnPkg.get(root.name);
+              if (!src) return;
+              importedVulnPkg.set(id.name, src);
+              grew = true;
+            },
+          });
+        }
+      }
     }
 
     traverse(ast, {
+      // `for (const x of xs)` / `for await (…)`: the loop variable is an ELEMENT of
+      // the iterated value. Jelly drives for-of through the iterator protocol, which
+      // yields nothing for a collection it has no tokens for (a fetched array), so
+      // the collection is bridged to the variable — the loop form of
+      // `array-callback-element`.
+      ForOfStatement(p) {
+        const right: any = p.node.right;
+        const left: any = p.node.left;
+        const id = left?.type === 'VariableDeclaration' ? left.declarations?.[0]?.id : left;
+        if (!right?.loc || !id) return;
+        const targets: any[] = [];
+        if (id.type === 'Identifier') targets.push(id);
+        else if (id.type === 'ObjectPattern')
+          for (const prop of id.properties) {
+            const v: any = prop.type === 'ObjectProperty' ? prop.value : prop.type === 'RestElement' ? prop.argument : undefined;
+            if (v?.type === 'Identifier') targets.push(v);
+          }
+        else if (id.type === 'ArrayPattern') for (const el of id.elements) if (el?.type === 'Identifier') targets.push(el);
+        // The iterated value, and — when it is a call on a value (`body.split('&')`,
+        // `text.matchAll(re)`, `Object.entries(x)` aside) — the value the call is made
+        // on: a native String/Array method result has no variable of its own, so the
+        // call alone bridges nothing.
+        const from = [ep(right)];
+        let recv: any = right;
+        while (recv?.type === 'CallExpression' && recv.callee?.type === 'MemberExpression' && !recv.callee.computed) recv = recv.callee.object;
+        if (recv !== right && recv?.type === 'Identifier' && recv.loc) from.push(ep(recv));
+        for (const t of targets) if (t.loc) passThrough.push({ from, to: ep(t), kind: 'for-of-element' });
+      },
       // JSON.parse(x) / decodeURIComponent(x) / String(x) / str.concat(x) / …
       CallExpression(p) {
         // Vulnerable-library transform: `forge.util.decode64(userInput)` — the
@@ -2538,9 +3245,8 @@ export async function detectSources(
         // BEFORE the builtin handling below and does not return, so a call that is
         // ALSO a modelled builtin still gets its precise bridge.
         if (importedVulnPkg.size) {
-          let root: any = p.node.callee;
-          while (root?.type === 'MemberExpression') root = root.object;
-          if (root?.type === 'Identifier' && importedVulnPkg.has(root.name) && p.node.loc) {
+          const root = rootIdentifier(p.node.callee);
+          if (root && importedVulnPkg.has(root.name) && p.node.loc) {
             const from = p.node.arguments
               .filter((a: any) => a && a.type !== 'SpreadElement' && a.loc)
               .map((a: any) => ep(a));
@@ -2673,10 +3379,95 @@ export async function detectSources(
             root = root.object;
           const from: EndpointRef[] = [];
           for (const a of p.node.arguments as any[]) {
-            if (a && a.type !== 'SpreadElement' && a.loc) from.push(ep(a));
+            // `form.append(...host.childNodes)` — a spread hands the container the
+            // spread operand's elements.
+            const v = a?.type === 'SpreadElement' ? a.argument : a;
+            if (v?.loc) from.push(ep(v));
           }
           if (root?.type === 'Identifier' && root.loc && from.length)
             passThrough.push({ from, to: ep(root), kind: 'element-to-container' });
+        }
+
+        // `recv.map((el) => …)`: the receiver's elements reach the callback's
+        // element parameter (`array-callback-element`). The receiver endpoint is the
+        // identifier or call expression itself (`q.split(',')` resolves to the split
+        // result, which `passthrough-chain` already feeds), else the root identifier
+        // of a member chain — the same coarseness as the container rules.
+        if (
+          callee.type === 'MemberExpression' &&
+          !callee.computed &&
+          callee.property.type === 'Identifier' &&
+          Object.hasOwn(ARRAY_CALLBACK_ELEMENT, callee.property.name)
+        ) {
+          const cb: any = p.node.arguments[0];
+          const param = cb?.params?.[ARRAY_CALLBACK_ELEMENT[callee.property.name]!];
+          if ((cb?.type === 'ArrowFunctionExpression' || cb?.type === 'FunctionExpression') && param?.type === 'Identifier' && param.loc) {
+            // The receiver chain walked down to its BASE identifier, through members
+            // and method calls alike (`q.split(',')` → `q`) — the chain-walk bridge's
+            // own rule, and the one endpoint that resolves by NAME to a binding
+            // (a call result resolves by column and can land on the identifier read
+            // beside it, which has no flow).
+            let recv: any = callee.object;
+            for (;;) {
+              if (recv && (recv.type === 'MemberExpression' || recv.type === 'OptionalMemberExpression')) recv = recv.object;
+              else if (
+                recv &&
+                (recv.type === 'CallExpression' || recv.type === 'OptionalCallExpression') &&
+                (recv.callee.type === 'MemberExpression' || recv.callee.type === 'OptionalMemberExpression')
+              )
+                recv = recv.callee.object;
+              // `(x.match(re) || []).map(cb)` — the data is the left operand; the
+              // right is the empty default. Parentheses are kept by some parsers.
+              else if (recv?.type === 'LogicalExpression') recv = recv.left;
+              else if (recv?.type === 'ParenthesizedExpression') recv = recv.expression;
+              else break;
+            }
+            if (recv?.loc) {
+              // The callback is never INVOKED in Jelly's view (the method is
+              // unmodelled), so its parameter has no flow var and neither do its
+              // reads — the same fact `pushDirectArgCalls` works around for
+              // sources. Bridge to what the body DOES with the element instead:
+              // the result of every call taking it directly (a sink anchors on its
+              // own result when its argument has no var), the target of an
+              // assignment and the id of a declarator; the parameter itself is
+              // kept for the in-house engine, which does materialise it.
+              const targets: EndpointRef[] = [ep(param)];
+              const seen = new Set<string>();
+              const push = (node: any) => {
+                if (!node?.loc) return;
+                const key = `${node.loc.start.line}:${node.loc.start.column}`;
+                if (!seen.has(key)) {
+                  seen.add(key);
+                  targets.push(ep(node));
+                }
+              };
+              const isParam = (n: any) => n?.type === 'Identifier' && n.name === param.name;
+              walkNodes(cb.body, (n: any) => {
+                if ((n.type === 'CallExpression' || n.type === 'OptionalCallExpression' || n.type === 'NewExpression') && n.arguments?.some(isParam)) push(n);
+                else if (n.type === 'AssignmentExpression' && isParam(n.right) && n.left?.type === 'Identifier') push(n.left);
+                else if (n.type === 'VariableDeclarator' && isParam(n.init) && n.id?.type === 'Identifier') push(n.id);
+              });
+              passThrough.push({ from: [ep(recv)], to: targets[0]!, kind: 'array-callback-element' });
+              for (const t of targets.slice(1)) passThrough.push({ from: [ep(recv)], to: t, kind: 'array-callback-element' });
+            }
+          }
+          // `recv.map(cb)`: the RESULT holds what the callback RETURNS. The
+          // chain-walk bridge carries the receiver into the result, but a
+          // callback that transforms the element (`map(pem =>
+          // certificateFromPem(pem))`) returns a value the receiver never held.
+          // Bridged from the callback's return expressions (an arrow's expression
+          // body, each `return x` of its own body — nested functions excluded).
+          if ((cb?.type === 'ArrowFunctionExpression' || cb?.type === 'FunctionExpression') && ARRAY_CALLBACK_RESULT.has(callee.property.name)) {
+            const returns: any[] = [];
+            if (cb.body?.type !== 'BlockStatement') returns.push(cb.body);
+            else
+              walkNodes(cb.body, (n: any, skip: () => void) => {
+                if (n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression' || n.type === 'FunctionDeclaration') return skip();
+                if (n.type === 'ReturnStatement' && n.argument) returns.push(n.argument);
+              });
+            const from = returns.filter((r) => r?.loc && r.type !== 'NullLiteral' && r.type !== 'BooleanLiteral' && r.type !== 'NumericLiteral').map(ep);
+            if (from.length) passThrough.push({ from, to: ep(p.node), kind: 'array-callback-result' });
+          }
         }
 
         let argIdxs: 'all' | number[] | null = null;
@@ -2701,12 +3492,21 @@ export async function detectSources(
           if (objName && Object.hasOwn(MEMBER_TRANSPARENT, objName) && MEMBER_TRANSPARENT[objName]!.has(method)) {
             argIdxs = [0];
             kind = 'member-transparent';
+          } else if (objName === 'path' && PATH_TRANSPARENT.has(method)) {
+            // `path.resolve(ROOT, file)` / `path.join(dir, name)`: the result is built from
+            // EVERY segment, and the user-controlled one is rarely the first.
+            argIdxs = 'all';
+            kind = 'member-transparent';
           } else if (method === 'concat') {
             // str.concat(x) — String methods are unmodeled by Jelly. (Array.concat
             // is already modeled; bridging it too is a harmless over-approximation.)
             argIdxs = 'all';
             receiver = true;
             kind = 'string-concat-method';
+          } else if (DOM_NODE_FACTORIES.has(method)) {
+            // doc.createComment(x) — the created node carries its text/name.
+            argIdxs = 'all';
+            kind = 'dom-node-factory';
           } else if (FILE_READER_PROMISE_METHODS.has(method)) {
             // `await file.arrayBuffer()` — the reader's RESULT inherits the receiver's
             // taint. Jelly leaves the result unmodeled, and `await` passes a
@@ -2737,12 +3537,27 @@ export async function detectSources(
       },
 
       // `new URL(x)` / `new URLSearchParams(x)` — the argument flows to the object.
+      // Any other `new X(args)` — the constructed INSTANCE carries its arguments
+      // (`new-instance`): Jelly stores them in the fields the constructor writes,
+      // not in the instance variable a sink receives.
       NewExpression(p) {
         const callee = p.node.callee;
-        if (callee.type !== 'Identifier' || !URL_TRANSPARENT_CTORS.has(callee.name)) return;
-        const arg = p.node.arguments[0];
-        if (arg && arg.type !== 'SpreadElement' && arg.loc && p.node.loc)
-          passThrough.push({ from: [ep(arg)], to: ep(p.node), kind: 'url-ctor' });
+        if (!p.node.loc) return;
+        if (callee.type === 'Identifier' && URL_TRANSPARENT_CTORS.has(callee.name)) {
+          const arg = p.node.arguments[0];
+          if (arg && arg.type !== 'SpreadElement' && arg.loc)
+            passThrough.push({ from: [ep(arg)], to: ep(p.node), kind: 'url-ctor' });
+          return;
+        }
+        // Not for `new Function(src)` (an eval, a sink in its own right) nor
+        // `new Promise(executor)` (the executor is a function; the promise bridge
+        // carries the value it resolves).
+        if (callee.type === 'Identifier' && (callee.name === 'Function' || callee.name === 'Promise')) return;
+        const from: EndpointRef[] = [];
+        for (const a of p.node.arguments as any[]) {
+          if (a && a.type !== 'SpreadElement' && a.loc) from.push(ep(a));
+        }
+        if (from.length) passThrough.push({ from, to: ep(p.node), kind: 'new-instance' });
       },
 
       // `url.searchParams` — the parsed URL's query object carries its taint.
@@ -2752,6 +3567,36 @@ export async function detectSources(
       MemberExpression(p) {
         const n: any = p.node;
         if (!n.loc || !n.object?.loc) return;
+        // A property read off a JSON.parse RESULT (`const parsed = JSON.parse(s);
+        // parsed.e`, any key, any depth): Jelly's JSON.parse model returns no object
+        // token, so `parsed.e` has nothing to read from and the taint ends at
+        // `parsed`. Scoped to bindings initialised by JSON.parse — a parsed
+        // document is user data through and through, so every field of it is.
+        {
+          const parent: any = p.parentPath?.node;
+          const isWrite = (parent?.type === 'AssignmentExpression' && parent.left === n) || (parent?.type === 'UpdateExpression' && parent.argument === n);
+          let root: any = n.object;
+          while (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression')) root = root.object;
+          if (!isWrite && root?.type === 'Identifier' && root.loc && isParseResultBinding(p.scope.getBinding(root.name))) {
+            passThrough.push({ from: [ep(root)], to: ep(n), kind: 'parse-result-member' });
+            return;
+          }
+        }
+        // A DOM CONTENT read off a tainted node — `host.childNodes`, `el.innerHTML`,
+        // `node.textContent`: the content IS what was written into the element
+        // (`host.innerHTML = draft` taints `host` through `property-assign-to-
+        // object`; this is the read half). A fixed list of DOM-only property names;
+        // `body`, `children`, `attributes` are deliberately absent (too generic).
+        if (!n.computed && n.property?.type === 'Identifier' && DOM_CONTENT_PROPS.has(n.property.name)) {
+          const parent: any = p.parentPath?.node;
+          const isWrite = parent?.type === 'AssignmentExpression' && parent.left === n;
+          let root: any = n.object;
+          while (root && (root.type === 'MemberExpression' || root.type === 'OptionalMemberExpression')) root = root.object;
+          if (!isWrite && root?.type === 'Identifier' && root.loc) {
+            passThrough.push({ from: [ep(root)], to: ep(n), kind: 'dom-content-read' });
+            return;
+          }
+        }
         if (n.computed) {
           // `x[k]` for a NON-literal `k` — the computed READ inherits the base's
           // taint. The mirror of `property-assign-to-object`, and the half that was
@@ -2782,11 +3627,53 @@ export async function detectSources(
         passThrough.push({ from: [ep(n.object)], to: ep(n), kind: 'url-searchparams-prop' });
       },
 
+      // `const [a, b] = x.split('.')` / `const { e, n } = parsed` — a destructuring
+      // declarator: each leaf binding is a COPY of part of the initialiser.
+      // Jelly destructures from array/object TOKENS; a bridged value (a string
+      // method's result, a JSON.parse result) has none, so the leaves stayed
+      // clean (`destructure`). A parse result keeps its own name
+      // (`parse-result-member`, the pattern form of the member read above).
+      VariableDeclarator(p) {
+        // `const shadow = host.attachShadow(…)`: what is written into the shadow root
+        // (`shadow.innerHTML = x`, `shadow.appendChild(n)`) is content of the HOST
+        // element — the node a sanitizer or a serializer is then handed.
+        const shadowInit: any = p.node.init;
+        const shadowId: any = p.node.id;
+        if (
+          shadowId?.type === 'Identifier' && shadowId.loc && shadowInit?.type === 'CallExpression' &&
+          shadowInit.callee?.type === 'MemberExpression' && !shadowInit.callee.computed &&
+          shadowInit.callee.property?.type === 'Identifier' && shadowInit.callee.property.name === 'attachShadow' &&
+          shadowInit.callee.object?.type === 'Identifier' && shadowInit.callee.object.loc
+        )
+          passThrough.push({ from: [ep(shadowId)], to: ep(shadowInit.callee.object), kind: 'element-to-container' });
+        const id: any = p.node.id;
+        const init: any = unwrapInit(p.node.init);
+        if (!init?.loc || (id.type !== 'ObjectPattern' && id.type !== 'ArrayPattern')) return;
+        const fromParse = isJsonParseCall(init) || (init.type === 'Identifier' && isParseResultBinding(p.scope.getBinding(init.name)));
+        const kind: BridgeTechnique = fromParse ? 'parse-result-member' : 'destructure';
+        const leaves: any[] = [];
+        const collect = (pat: any): void => {
+          if (!pat) return;
+          if (pat.type === 'Identifier') leaves.push(pat);
+          else if (pat.type === 'ObjectPattern') for (const pr of pat.properties) collect(pr.type === 'RestElement' ? pr.argument : pr.value);
+          else if (pat.type === 'ArrayPattern') for (const el of pat.elements) collect(el?.type === 'RestElement' ? el.argument : el);
+          else if (pat.type === 'AssignmentPattern') collect(pat.left);
+        };
+        collect(id);
+        for (const leaf of leaves) if (leaf.loc) passThrough.push({ from: [ep(init)], to: ep(leaf), kind });
+      },
+
       // `x${a}y` — each interpolation flows into the template result.
       TemplateLiteral(p) {
         if (!p.node.expressions.length || !p.node.loc) return;
-        const from = p.node.expressions.filter((e: any) => e.loc).map(ep);
+        const from = p.node.expressions.filter((e: any) => e.loc).flatMap(operandEndpoints);
         if (from.length) passThrough.push({ from, to: ep(p.node), kind: 'template-literal' });
+        // A template that initialises a binding (`const position = \`${frame.file}:…\``):
+        // when the literal has no variable of its own the edge above lands nowhere, so
+        // the binding is a target too.
+        const decl: any = p.parent;
+        if (from.length && decl?.type === 'VariableDeclarator' && decl.init === p.node && decl.id?.type === 'Identifier' && decl.id.loc)
+          passThrough.push({ from, to: ep(decl.id), kind: 'template-literal' });
       },
 
       // `a + b` — the `+` result has no Jelly var; connect operands to the
@@ -2796,7 +3683,7 @@ export async function detectSources(
         if (p.parent?.type === 'BinaryExpression' && p.parent.operator === '+') return; // inner
         const to = plusConsumer(p, ep);
         if (!to) return;
-        const from = flattenPlus(p.node).filter((n: any) => n?.loc).map(ep);
+        const from = flattenPlus(p.node).filter((n: any) => n?.loc).flatMap(operandEndpoints);
         if (from.length) passThrough.push({ from, to, kind: 'plus-concat' });
       },
 
@@ -3155,6 +4042,17 @@ export async function detectSources(
       perFileAuto.push({ file, varToFactory, varToObject, importedNames, localWrapperNames, calls });
     }
     if (settersToState.size) settersByFile.set(file, settersToState);
+    if (factoryBindings.size) {
+      const exported = exportedNamesOf(ast, factoryBindings);
+      if (exported.size) exportedFactories.set(path.resolve(file), exported);
+    }
+  }
+
+  // Join the imported-factory calls with the exporting module's factory bindings.
+  for (const c of importedFactoryCalls) {
+    const target = resolveRelativeModule(path.dirname(c.file), c.specifier, exportedFactories);
+    const fac = target?.get(c.importedName);
+    if (fac) returnedSinkHits.push({ file: c.file, line: c.line, col: c.col, factory: fac, args: c.args });
   }
 
   // Deferred auto sink-alias resolution: a call goes through a wrapper when its
@@ -3308,6 +4206,24 @@ export async function detectSources(
     }).catch(() => undefined);
   }
 
+  // The storage bridge: a value written under a LITERAL key flows to every read
+  // of that key in the same store. Ordinary taint — what it carries is whatever
+  // reached the write; a read no write matches (or a computed key) gets no edge
+  // and stays a stored-tier source only.
+  const siteOf = (a: StorageAccess): string =>
+    `${opts.projectPath ? toReportPath(a.file, opts.projectPath) : path.basename(a.file)}:${a.line}`;
+  for (const r of storageReads) {
+    for (const w of storageWrites) {
+      if (w.store !== r.store || w.key !== r.key) continue;
+      passThrough.push({
+        from: [w.ref],
+        to: r.ref,
+        kind: 'storage-key',
+        note: `stored under '${r.key}' (${r.store}) at ${siteOf(w)}, read at ${siteOf(r)}`,
+      });
+    }
+  }
+
   return {
     hits,
     bridges,
@@ -3320,6 +4236,7 @@ export async function detectSources(
     rnSinkHits,
     pipeSinkCalls,
     skippedFiles,
+    ...(storageHits.length ? { storageHits } : {}),
   };
 }
 

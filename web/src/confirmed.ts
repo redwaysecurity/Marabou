@@ -9,8 +9,40 @@ import type { FindingDetail, VulnerabilityRow } from './types';
  * a verdict — falls back to computing from verdict + taintStatus if the server
  * did not send the flag.
  */
+/**
+ * REVIEW level: the vulnerable call is reached ONLY from stored data
+ * (localStorage / sessionStorage). Shown, labelled and filterable — never
+ * confirmed, in no confirmed count.
+ */
+export const STORED_REVIEW_META = {
+  label: 'stored, lower trust — review',
+  color: '#B0831F',
+  title:
+    'Reached only from stored data (localStorage / sessionStorage), and by no direct user-input source. ' +
+    'Exploitable only if an attacker can write that storage key. Review level: not counted as confirmed.',
+};
+
+/** A row with review-level content: reached only from stored data, or with further stored-only sinks. */
+export function isReviewRow(r: Pick<VulnerabilityRow, 'review' | 'reviewSinks'>): boolean {
+  return r.review === true || (r.reviewSinks ?? 0) > 0;
+}
+
+/** The chip text for a row's review-level content. */
+export function reviewChipLabel(r: Pick<VulnerabilityRow, 'review' | 'reviewSinks'>): string {
+  return r.review ? STORED_REVIEW_META.label : `+${r.reviewSinks} stored-only sink${r.reviewSinks === 1 ? '' : 's'} — review`;
+}
+
+export function isReviewFinding(f: Pick<FindingDetail, 'verdict' | 'taint'>): boolean {
+  return (
+    (f.verdict === 'reachable' || f.verdict === 'used-in-app') &&
+    f.taint?.status === 'reaches' &&
+    (f.taint as { trust?: string }).trust === 'stored'
+  );
+}
+
 export function isConfirmedRow(r: VulnerabilityRow): boolean {
   if (typeof r.confirmed === 'boolean') return r.confirmed;
+  if (r.review) return false;
   return (
     (r.verdict === 'reachable' || r.verdict === 'used-in-app') && r.taintStatus === 'reaches'
   );
@@ -20,7 +52,9 @@ export function isConfirmedRow(r: VulnerabilityRow): boolean {
  * in shipped app code (verdict reachable/used-in-app AND taint reaches). */
 export function isConfirmedFinding(f: Pick<FindingDetail, 'verdict' | 'taint'>): boolean {
   return (
-    (f.verdict === 'reachable' || f.verdict === 'used-in-app') && f.taint?.status === 'reaches'
+    (f.verdict === 'reachable' || f.verdict === 'used-in-app') &&
+    f.taint?.status === 'reaches' &&
+    (f.taint as { trust?: string }).trust !== 'stored'
   );
 }
 

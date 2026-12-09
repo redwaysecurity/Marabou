@@ -1,38 +1,18 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { createProject, deleteProject, listProjects } from '../api';
-import type { ProjectWithCounts, VexStatus } from '../types';
-import { VEX_META, VEX_ORDER } from '../vex';
+import { createProject, deleteProject, getWorkspaceTrend, listProjects } from '../api';
+import type { ProjectWithCounts, WorkspaceTrendPoint } from '../types';
 import { loadPathHistory, pushPathHistory, savePathHistory } from '../path-history';
-
-/** A stacked meter of a project's VEX triage counts (the "status ledger"). */
-function Ledger({ counts }: { counts: Record<VexStatus, number> }) {
-  const total = VEX_ORDER.reduce((n, s) => n + counts[s], 0);
-  if (total === 0) return <div className="ledger-empty">No vulnerabilities triaged yet.</div>;
-  return (
-    <>
-      <div className="ledger" title={`${total} vulnerabilities`}>
-        {VEX_ORDER.map((s) =>
-          counts[s] > 0 ? (
-            <span key={s} style={{ width: `${(counts[s] / total) * 100}%`, background: VEX_META[s].color }} />
-          ) : null,
-        )}
-      </div>
-      <div className="ledger-legend">
-        {VEX_ORDER.filter((s) => counts[s] > 0).map((s) => (
-          <span key={s} className="ledger-key">
-            <span className="ledger-dot" style={{ background: VEX_META[s].color }} />
-            {counts[s]} {VEX_META[s].short}
-          </span>
-        ))}
-      </div>
-    </>
-  );
-}
+import { Ledger, VerdictTiers } from '../components/Ledger';
+import { WorkspaceSummary } from '../components/WorkspaceSummary';
 
 /** Dashboard: add/remove projects and read each one's triage ledger. */
 export function ProjectsDashboard() {
   const [projects, setProjects] = useState<ProjectWithCounts[]>([]);
+  // The workspace history, loaded beside the projects; a failure is shown on
+  // the summary, not swallowed (an old server build has no route for it).
+  const [trend, setTrend] = useState<WorkspaceTrendPoint[]>([]);
+  const [trendError, setTrendError] = useState<string | null>(null);
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +29,16 @@ export function ProjectsDashboard() {
     savePathHistory([]);
   };
 
-  const reload = () => listProjects().then(setProjects).catch((e) => setError(e.message));
+  const reload = () =>
+    Promise.all([
+      listProjects().then(setProjects).catch((e) => setError(e.message)),
+      getWorkspaceTrend()
+        .then((t) => {
+          setTrend(t);
+          setTrendError(null);
+        })
+        .catch((e) => setTrendError((e as Error).message)),
+    ]);
   useEffect(() => {
     void reload();
   }, []);
@@ -160,6 +149,8 @@ export function ProjectsDashboard() {
           </p>
         </div>
       ) : (
+        <>
+        <WorkspaceSummary projects={projects} trend={trend} trendError={trendError} />
         <div className="grid">
           {projects.map((p) => (
             <div key={p.id} className="card project-card">
@@ -174,60 +165,11 @@ export function ProjectsDashboard() {
                 <div className="project-name">{p.name}</div>
                 {/* Guard the shape: a server not yet restarted after this change
                     omits verdictCounts — fall back rather than crash the card. */}
-                {(() => {
-                  const vc = p.verdictCounts ?? {
-                    exploitable: p.confirmedCount,
-                    reachable: 0,
-                    unknown: 0,
-                    notReachable: 0,
-                  };
-                  return (
-                <div className="project-verdicts">
-                  {[
-                    {
-                      key: 'exploitable',
-                      n: vc.exploitable,
-                      label: 'exploitable',
-                      color: '#E5484D',
-                      title:
-                        'Confirmed exploitable: a vulnerable call is reachable in shipped app code AND user input reaches it.',
-                    },
-                    {
-                      key: 'reachable',
-                      n: vc.reachable,
-                      label: 'reachable',
-                      color: '#DB7A0E',
-                      title:
-                        'Reachable / used-in-app but NOT confirmed exploitable — the vulnerable code is used, no user-input flow proven.',
-                    },
-                    {
-                      key: 'unknown',
-                      n: vc.unknown,
-                      label: 'unknown',
-                      color: '#B0831F',
-                      title: 'Could not be decided (ambiguity, loaded-but-unmatched, framework-internal, …).',
-                    },
-                    {
-                      key: 'notReachable',
-                      n: vc.notReachable,
-                      label: 'not reachable',
-                      color: '#46A758',
-                      title: 'Provably not loadable / not called from the app.',
-                    },
-                  ].map((t) => (
-                    <span
-                      key={t.key}
-                      className={`pv-cell${t.n > 0 ? ' hot' : ''}`}
-                      style={{ ['--pv' as string]: t.color }}
-                      title={t.title}
-                    >
-                      <b className="pv-num">{t.n}</b>
-                      <span className="pv-label">{t.label}</span>
-                    </span>
-                  ))}
-                </div>
-                  );
-                })()}
+                <VerdictTiers
+                  counts={
+                    p.verdictCounts ?? { exploitable: p.confirmedCount, reachable: 0, unknown: 0, notReachable: 0 }
+                  }
+                />
                 <div className="project-path">{p.rootPath}</div>
                 <div className="muted small" style={{ marginTop: 4 }}>
                   {p.lastScannedAt
@@ -239,6 +181,7 @@ export function ProjectsDashboard() {
             </div>
           ))}
         </div>
+        </>
       )}
     </div>
   );

@@ -144,6 +144,33 @@ describe('resolveSpecsForPackage — per-package spec selection', () => {
     expect(r.specs.map((s) => s.advisoryId)).toEqual(['GHSA-1', 'GHSA-2']);
   });
 
+  it('keeps every advisory: a function-level spec never suppresses another advisory’s import-level spec', () => {
+    // One pinpointed advisory plus three that only have `import <next>` specs
+    // (framework-runtime advisories): all four run, the function-level one as is.
+    const mixed = [
+      spec('next', '<16.2.5', 'GHSA-fn'),
+      { ...spec('next', '<16.2.5', 'GHSA-imp-1'), apiPattern: ['import <next/*>'] },
+      { ...spec('next', '<16.2.5', 'GHSA-imp-2'), apiPattern: ['import <next>'] },
+      { ...spec('next', '<16.2.5', 'GHSA-imp-3'), apiPattern: 'import <next/*>' },
+    ];
+    const r = resolveSpecsForPackage(mixed, 'next', ['16.2.4']);
+    expect(r.specs.map((s) => s.advisoryId)).toEqual(['GHSA-fn', 'GHSA-imp-1', 'GHSA-imp-2', 'GHSA-imp-3']);
+    expect(r.precision).toBe('function');
+  });
+
+  it('prefers the function-level spec when the SAME advisory has both', () => {
+    const both = [
+      { ...spec('lodash', '<4.17.21', 'GHSA-1'), apiPattern: ['import <lodash>'] },
+      spec('lodash', '<4.17.21', 'GHSA-1'),
+      { ...spec('lodash', '<4.17.21', 'GHSA-2'), apiPattern: ['import <lodash>'] },
+    ];
+    const r = resolveSpecsForPackage(both, 'lodash', installed);
+    expect(r.specs.map((s) => [s.advisoryId, s.apiPattern])).toEqual([
+      ['GHSA-1', spec('lodash', '<4.17.21', 'GHSA-1').apiPattern],
+      ['GHSA-2', ['import <lodash>']],
+    ]);
+  });
+
   it('runs only the selected advisory when advisoryIds is given', () => {
     const r = resolveSpecsForPackage(specs, 'lodash', installed, ['GHSA-2']);
     expect(r.specs.map((s) => s.advisoryId)).toEqual(['GHSA-2']);

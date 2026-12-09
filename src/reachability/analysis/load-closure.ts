@@ -97,6 +97,12 @@ export interface LoadClosure {
    */
   frameworkRuntime: Set<string>;
   /**
+   * Why each `frameworkRuntime` package was force-added, one sentence per
+   * package (`next` → the server loads it; `@babel/runtime` → the Babel config
+   * injects it), so a verdict can explain a load no app import shows.
+   */
+  frameworkRuntimeWhy: Record<string, string>;
+  /**
    * Where the probed member names are spelled across the closure, when an
    * {@link ApiProbe} was requested — the evidence for the API-absence proof
    * (`api-absence.ts`). Collected during the same walk, from the same parse.
@@ -187,7 +193,13 @@ async function findPackageDir(
   projectRoot: string,
   workspaceRoot: string = projectRoot,
 ): Promise<string | undefined> {
-  const boundary = fromFile.startsWith(projectRoot) ? projectRoot : workspaceRoot;
+  // The search goes up to the WORKSPACE root, as Node's does: when the analysed
+  // project is itself a workspace member, its dependencies (and its sibling
+  // members' links) are hoisted to the monorepo root, above the project. Stopping
+  // at the project made a member's import of a sibling library "not installed" —
+  // a safe leaf — and the closure then proved that library's dependencies
+  // unloaded (corpus COV-monorepo-workspaces: lodash falsely not-reachable).
+  const boundary = fromFile.startsWith(workspaceRoot) ? workspaceRoot : projectRoot;
   if (!fromFile.startsWith(boundary)) return undefined;
   let dir = path.dirname(fromFile);
   while (dir.startsWith(boundary)) {
@@ -396,20 +408,181 @@ async function listPackageSourceFiles(dir: string): Promise<string[]> {
  * directly, so those packages are already in the closure and need no special case;
  * `next` is the one whose runtime is import-invisible from the routes.
  */
-async function frameworkRuntimePackages(projectRoot: string): Promise<Set<string>> {
-  const out = new Set<string>();
+async function frameworkRuntimePackages(projectRoot: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
   let deps: Record<string, unknown> = {};
+  let manifest: any = {};
   try {
-    const pj = JSON.parse(await fs.readFile(path.join(projectRoot, 'package.json'), 'utf8'));
-    deps = { ...(pj.dependencies ?? {}), ...(pj.devDependencies ?? {}) };
+    manifest = JSON.parse(await fs.readFile(path.join(projectRoot, 'package.json'), 'utf8'));
+    deps = { ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) };
   } catch {
     /* no manifest — fall back to config-file signals only */
   }
   const hasNextConfig = await someExists(projectRoot, [
     'next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs',
   ]);
-  if ('next' in deps || hasNextConfig) out.add('next');
+  if ('next' in deps || hasNextConfig) {
+    out.set('next', 'the Next.js server imports the route files and, with them, its own runtime — a route file never imports `next`');
+  }
+  for (const { pkg, why } of await buildInjectedRuntimePackages(projectRoot, manifest)) {
+    if (!out.has(pkg)) out.set(pkg, why);
+  }
   return out;
+}
+
+/** A package a build tool IMPORTS INTO the compiled output, and the config line that says so. */
+interface InjectedRuntime {
+  pkg: string;
+  why: string;
+}
+
+const BABEL_JSON_CONFIGS = ['babel.config.json', '.babelrc', '.babelrc.json'];
+const BABEL_JS_CONFIGS = ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', '.babelrc.js', '.babelrc.cjs', '.babelrc.mjs'];
+
+/**
+ * Packages the BUILD injects into the compiled output, which no source file
+ * imports — the same blind spot as the framework runtime, one level down:
+ *
+ * - `@babel/plugin-transform-runtime` rewrites Babel's inline helpers into
+ *   imports of `@babel/runtime` (`-corejs2`/`-corejs3` with the `corejs` option)
+ *   unless `helpers: false`;
+ * - `@babel/preset-env` with `useBuiltIns: 'usage' | 'entry'` injects `core-js`
+ *   (and `regenerator-runtime`) imports;
+ * - `tsconfig.json` `compilerOptions.importHelpers` makes tsc import its
+ *   helpers from `tslib`.
+ *
+ * CVE-2025-27789 is the motivating case: the quadratic `.replace` helper ships
+ * in `@babel/runtime`, the app's `babel.config.json` enables transform-runtime,
+ * and the static closure — which only sees source — proved the package never
+ * loaded. A JSON config is parsed (presets/plugins, `env`, `overrides`); a
+ * JavaScript config is scanned textually, never executed, erring towards
+ * adding (adding only withholds a `not-reachable`). Only a config that enables
+ * the injection counts: the mere presence of the package does not.
+ */
+async function buildInjectedRuntimePackages(projectRoot: string, manifest: any): Promise<InjectedRuntime[]> {
+  const out: InjectedRuntime[] = [];
+  const read = async (name: string): Promise<string | undefined> => {
+    try {
+      return await fs.readFile(path.join(projectRoot, name), 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+  if (manifest && typeof manifest.babel === 'object' && manifest.babel) {
+    out.push(...injectedFromBabelConfig(manifest.babel, 'package.json "babel"'));
+  }
+  for (const name of BABEL_JSON_CONFIGS) {
+    const text = await read(name);
+    if (text === undefined) continue;
+    const cfg = parseJsonc(text);
+    if (cfg) out.push(...injectedFromBabelConfig(cfg, name));
+    else out.push(...injectedFromBabelText(text, name));
+  }
+  for (const name of BABEL_JS_CONFIGS) {
+    const text = await read(name);
+    if (text !== undefined) out.push(...injectedFromBabelText(text, name));
+  }
+  const ts = await tsImportHelpers(projectRoot, 'tsconfig.json', 0);
+  if (ts) out.push({ pkg: 'tslib', why: `${ts} sets compilerOptions.importHelpers, so tsc imports its helpers from tslib in the compiled output` });
+  return out;
+}
+
+/** JSON with comments and trailing commas (tsconfig, and Babel configs in the wild). */
+function parseJsonc(text: string): any | undefined {
+  try {
+    return JSON.parse(text);
+  } catch {
+    /* tolerant pass */
+  }
+  const stripped = text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:"'\\])\/\/.*$/gm, '$1')
+    .replace(/,\s*([}\]])/g, '$1');
+  try {
+    return JSON.parse(stripped);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Every preset/plugin entry of a Babel config object, `env` and `overrides` included. */
+function babelEntries(cfg: any, out: { name: string; opts: any }[]): void {
+  if (!cfg || typeof cfg !== 'object') return;
+  for (const key of ['presets', 'plugins']) {
+    const list = cfg[key];
+    if (!Array.isArray(list)) continue;
+    for (const e of list) {
+      if (typeof e === 'string') out.push({ name: e, opts: {} });
+      else if (Array.isArray(e) && typeof e[0] === 'string') out.push({ name: e[0], opts: e[1] && typeof e[1] === 'object' ? e[1] : {} });
+    }
+  }
+  if (cfg.env && typeof cfg.env === 'object') for (const v of Object.values(cfg.env)) babelEntries(v, out);
+  if (Array.isArray(cfg.overrides)) for (const o of cfg.overrides) babelEntries(o, out);
+}
+
+const isTransformRuntime = (name: string): boolean =>
+  /(^|\/)(?:@babel\/)?(?:plugin-)?transform-runtime$/.test(name) || name === '@babel/transform-runtime';
+const isPresetEnv = (name: string): boolean =>
+  name === '@babel/preset-env' || name === '@babel/env' || name === 'env' || /(^|\/)babel-preset-env$/.test(name);
+
+function runtimeHelpersPackage(corejs: unknown): string {
+  const v = corejs && typeof corejs === 'object' ? (corejs as any).version : corejs;
+  return v === 3 || v === '3' ? '@babel/runtime-corejs3' : v === 2 || v === '2' ? '@babel/runtime-corejs2' : '@babel/runtime';
+}
+
+function injectedFromBabelConfig(cfg: any, source: string): InjectedRuntime[] {
+  const entries: { name: string; opts: any }[] = [];
+  babelEntries(cfg, entries);
+  const out: InjectedRuntime[] = [];
+  for (const { name, opts } of entries) {
+    if (isTransformRuntime(name) && opts.helpers !== false) {
+      const pkg = runtimeHelpersPackage(opts.corejs);
+      out.push({ pkg, why: `${source} enables ${name}, which rewrites Babel's helpers into imports of ${pkg} in the compiled output` });
+    }
+    if (isPresetEnv(name) && (opts.useBuiltIns === 'usage' || opts.useBuiltIns === 'entry')) {
+      for (const pkg of ['core-js', 'regenerator-runtime']) {
+        out.push({ pkg, why: `${source} sets ${name} useBuiltIns: "${opts.useBuiltIns}", which injects ${pkg} imports into the compiled output` });
+      }
+    }
+  }
+  return out;
+}
+
+/** A JavaScript Babel config is not executed: a textual scan, erring towards adding. */
+function injectedFromBabelText(text: string, source: string): InjectedRuntime[] {
+  const out: InjectedRuntime[] = [];
+  if (/transform-runtime/.test(text) && !/helpers\s*:\s*false/.test(text)) {
+    const corejs = /corejs\s*:\s*(?:\{[^}]*version\s*:\s*)?['"]?([23])/.exec(text);
+    const pkg = runtimeHelpersPackage(corejs?.[1]);
+    out.push({ pkg, why: `${source} mentions @babel/plugin-transform-runtime (scanned as text, not executed), which rewrites Babel's helpers into imports of ${pkg} in the compiled output` });
+  }
+  const m = /useBuiltIns\s*:\s*['"](usage|entry)['"]/.exec(text);
+  if (m) {
+    for (const pkg of ['core-js', 'regenerator-runtime']) {
+      out.push({ pkg, why: `${source} sets useBuiltIns: "${m[1]}" (scanned as text, not executed), which injects ${pkg} imports into the compiled output` });
+    }
+  }
+  return out;
+}
+
+/** The tsconfig (this one or an `extends` ancestor, up to 3 levels) that turns `importHelpers` on, if any. */
+async function tsImportHelpers(projectRoot: string, rel: string, depth: number): Promise<string | undefined> {
+  if (depth > 3) return undefined;
+  let cfg: any;
+  try {
+    cfg = parseJsonc(await fs.readFile(path.resolve(projectRoot, rel), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!cfg || typeof cfg !== 'object') return undefined;
+  const v = cfg.compilerOptions?.importHelpers;
+  if (v === true) return rel;
+  if (v === false) return undefined;
+  if (typeof cfg.extends === 'string' && (cfg.extends.startsWith('.') || cfg.extends.startsWith('/'))) {
+    const parent = cfg.extends.endsWith('.json') ? cfg.extends : `${cfg.extends}.json`;
+    return tsImportHelpers(projectRoot, path.join(path.dirname(rel), parent), depth + 1);
+  }
+  return undefined;
 }
 
 async function someExists(root: string, names: string[]): Promise<boolean> {
@@ -433,18 +606,22 @@ export async function computeLoadClosure(
   // Canonical (symlink-free): the walk compares resolver answers against this root.
   const projectRoot = await canonicalPath(projectPath);
   // The API-usage probe rides on the same walk and the same parse (see api-usage-probe.ts).
-  const probe = opts.apiProbe && opts.apiProbe.names.size > 0 ? opts.apiProbe : undefined;
+  // On when a spec asks for a member name OR a package's bindings (the binding-absence proof).
+  const probe = opts.apiProbe && (opts.apiProbe.names.size > 0 || opts.apiProbe.packages.size > 0) ? opts.apiProbe : undefined;
   const collector = probe ? new ApiUsageCollector(probe, projectRoot) : undefined;
   // The "not-installed → safe leaf" rule is only sound when deps ARE installed:
   // a missing package in an installed tree is genuinely optional/absent (won't
   // load), but with NO node_modules every bare import looks "missing" for a mundane
   // reason, and a declared dep COULD load in production — so we stay conservative
   // (unresolved → unbounded) and prune nothing.
-  const nodeModulesPresent = await isDir(path.join(projectRoot, 'node_modules'));
   // The outer boundary of the unbuilt-workspace fallback (see `workspace-source.ts`).
   // Resolved once: it is a walk up the filesystem, and it is the same answer for
   // every specifier in the run.
   const workspaceRoot = await findWorkspaceRoot(projectRoot);
+  // A workspace member's dependencies are hoisted to the monorepo root: installed
+  // there counts as installed.
+  const nodeModulesPresent =
+    (await isDir(path.join(projectRoot, 'node_modules'))) || (workspaceRoot !== projectRoot && (await isDir(path.join(workspaceRoot, 'node_modules'))));
   /** Packages whose entry came from their SOURCES because their build output was
    *  missing — surfaced, because "analysed from src" is worth knowing. */
   const workspaceSourcePackages = new Set<string>();
@@ -483,7 +660,7 @@ export async function computeLoadClosure(
       for (const spec of imports.statics) {
         if (!spec.startsWith('.') && !isBuiltin(spec)) importedPackages.add(parseSpec(spec).pkg);
       }
-      collector.record(file, imports.probe, importedPackages);
+      collector.record(file, imports.probe, importedPackages, (spec) => parseSpec(spec).pkg);
     }
     if (imports.hasExternalDynamic) {
       if (dynamicLoadBlockers.length < MAX_RECORDED_BLOCKERS) dynamicLoadBlockers.push(file);
@@ -579,8 +756,12 @@ export async function computeLoadClosure(
   );
   // The framework's own runtime is loaded by the server even though no app file
   // imports it — never prove IT not-reachable (see frameworkRuntimePackages).
-  const frameworkRuntime = await frameworkRuntimePackages(projectRoot);
+  const frameworkRuntimeWhy = await frameworkRuntimePackages(projectRoot);
+  const frameworkRuntime = new Set(frameworkRuntimeWhy.keys());
   for (const fp of frameworkRuntime) loadedPackages.add(fp);
+  if (frameworkRuntime.size > 0) {
+    logger.debug(`Load closure: force-loaded by the framework/build runtime — ${[...frameworkRuntime].join(', ')}`);
+  }
 
   return {
     bounded,
@@ -593,6 +774,7 @@ export async function computeLoadClosure(
       .sort((a, b) => b.count - a.count),
     filesWalked: visited.size,
     frameworkRuntime,
+    frameworkRuntimeWhy: Object.fromEntries(frameworkRuntimeWhy),
     ...(collector ? { apiUsage: collector.toIndex() } : {}),
   };
 }

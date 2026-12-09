@@ -37,6 +37,7 @@ import {
 import {
   CALL_INVOCATION_METHODS,
   ENTRY_DEFAULT_EXPORT_INVOCATIONS,
+  USE_SERVER_EXPORT_INVOCATIONS,
   IMPORT_CALL_INVOCATIONS,
   JSX_INVOCATION_ATTRS,
   jsxModelAppliesTo,
@@ -1415,6 +1416,38 @@ export async function scanFrameworkInvocations(
         const decl = (ast.program?.body ?? []).find((n: any) => n?.type === 'ExportDefaultDeclaration');
         const site = spanOf(decl, file);
         if (rootFn && caller && callee) edges.push({ caller, callee, model, ...(site ? { site } : {}) });
+      }
+    }
+
+    // --- a 'use server' module: every exported function is a Server Function ---
+    // The directive must be the module's own (a Program directive), and only
+    // function exports get an edge — an exported constant is not callable.
+    if ((ast.program?.directives ?? []).some((d: any) => d?.value?.value === 'use server')) {
+      const moduleScope = ast.program ?? ast;
+      const caller = spanOf(moduleScope, file);
+      for (const model of USE_SERVER_EXPORT_INVOCATIONS.filter(gated)) {
+        for (const st of ast.program.body ?? []) {
+          const fns: any[] = [];
+          if (st?.type === 'ExportNamedDeclaration' && st.declaration) {
+            if (isFunctionNode(st.declaration)) fns.push(st.declaration);
+            else if (st.declaration.type === 'VariableDeclaration')
+              for (const d of st.declaration.declarations) if (isFunctionNode(unwrapHandler(d.init))) fns.push(unwrapHandler(d.init));
+          } else if (st?.type === 'ExportNamedDeclaration' && !st.source) {
+            for (const sp of st.specifiers ?? []) {
+              const local = sp.local?.type === 'Identifier' ? idx.named.get(sp.local.name) : undefined;
+              if (local) fns.push(local);
+            }
+          } else if (st?.type === 'ExportDefaultDeclaration') {
+            const d = unwrapHandler(st.declaration);
+            const fn = isFunctionNode(d) ? d : st.declaration?.type === 'Identifier' ? idx.named.get(st.declaration.name) : undefined;
+            if (fn) fns.push(fn);
+          }
+          for (const fnNode of fns) {
+            const callee = spanOf(fnNode, file);
+            const site = spanOf(st, file);
+            if (caller && callee) edges.push({ caller, callee, model, ...(site ? { site } : {}) });
+          }
+        }
       }
     }
 

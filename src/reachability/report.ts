@@ -1,3 +1,4 @@
+import { STORED_REVIEW_LABEL, isStoredReview } from './confirmed.js';
 import path from 'node:path';
 import {
   APP_PACKAGE_SENTINEL,
@@ -127,6 +128,14 @@ export function formatReachabilitySummary(
           ? `${c.cyan('full')} ${c.dim('(all dependencies analyzed)')}`
           : `${c.cyan('scoped')} ${c.dim(`(${report.includedPackages?.length ?? 0} package(s))`)}`;
     lines.push(`  ${c.dim('Mode')}          ${label}`);
+    if (report.scope) {
+      const s = report.scope;
+      lines.push(
+        `  ${c.dim('Scope')}         ${s.size} package(s) per analysis at most` +
+          (s.cap === null ? c.dim(' · no cap') : c.dim(` · cap ${s.cap}`)) +
+          (s.capped ? c.yellow(` · CAPPED — ${s.dropped} caller(s) left out, reduced`) : ''),
+      );
+    }
   }
   lines.push(
     `  ${c.dim('Jelly')}         ${report.jelly.reachablePackages} reachable packages · ` +
@@ -134,7 +143,14 @@ export function formatReachabilitySummary(
       `${formatUnresolved(report.jelly.reachableUnresolvedCalls)} unresolved dynamic calls` +
       `${report.jelly.approx ? c.dim(' · approx on') : ''}` +
       `${report.jelly.approxDropped ? c.yellow(' · approx FAILED → fell back') : ''}` +
-      `${report.jelly.truncated ? c.yellow(' · truncated (timeout)') : ''}`,
+      `${report.jelly.truncated ? c.yellow(' · truncated (timeout)') : ''}` +
+      `${
+        report.jelly.maxIndirections === undefined
+          ? ''
+          : report.jelly.maxIndirections === null
+            ? c.dim(' · fixpoint unbounded')
+            : c.dim(` · fixpoint ≤ ${report.jelly.maxIndirections} indirections`)
+      }`,
   );
   // Explicit, not inferred: `approx: false` alone cannot tell "not requested"
   // from "requested and crashed". The fallback is sound (approx only adds edges)
@@ -170,12 +186,32 @@ export function formatReachabilitySummary(
         c.dim(' (user input reaches a vulnerable call in app code)'),
     );
   }
+  {
+    // Review level: reached only from stored data. Listed whatever the cut hides.
+    const review = (report as { review?: { advisoryId: string; package: string; storedOnlySinks?: number }[] }).review ?? [];
+    if (review.length > 0) {
+      lines.push(
+        `  ${c.dim('Review')}        ${c.yellow(`${review.length} ${STORED_REVIEW_LABEL}`)}` +
+          c.dim(' (reached only from localStorage / sessionStorage; not confirmed, no exit code)'),
+      );
+      for (const r of review.slice(0, 10))
+        lines.push(c.dim(`                ${r.advisoryId}  ${r.package}${r.storedOnlySinks ? `  (${r.storedOnlySinks} further sink${r.storedOnlySinks === 1 ? '' : 's'} only stored data reaches)` : ''}`));
+      if (review.length > 10) lines.push(c.dim(`                … ${review.length - 10} more (--all shows each)`));
+    }
+  }
   if (report.analysisReduced) {
     lines.push(
       c.dim(
         `  reduced analysis → Jelly's "no path" shown as "unknown"; "not-reachable" only when a ` +
           `static load-closure proves the package cannot be loaded (no false "safe").`,
       ),
+    );
+  }
+  if (report.exposure) {
+    const e = report.exposure;
+    lines.push(
+      `  ${c.dim('Exposure')}      ${e.exposed} exposed  ${c.dim('·')}  ${e.notExposed} not-exposed  ${c.dim('·')}  ${e.unknown} unknown` +
+        c.dim(' (is the framework feature each advisory needs enabled here?)'),
     );
   }
   if (report.taint) {
@@ -186,6 +222,9 @@ export function formatReachabilitySummary(
     const err = report.taint.error ? c.yellow(` · pass error: ${report.taint.error}`) : '';
     lines.push(
       `  ${c.dim('Data flow')}     ${reaches}` +
+        (((report as { review?: unknown[] }).review?.length ?? 0) > 0
+          ? c.dim(` (${(report as { review?: unknown[] }).review!.length} of them only from stored data — review)`)
+          : '') +
         c.dim(` · ${report.taint.sourcesDetected} user-input source(s) detected`) +
         err,
     );
@@ -216,6 +255,8 @@ export function formatReachabilitySummary(
     );
     lines.push('');
   }
+
+  lines.push(...formatScriptContexts(report));
 
   const confirmed = report.confirmedCount;
   const reach = report.summary.reachable;
@@ -272,6 +313,10 @@ function formatFinding(f: ReachabilityFindingFull): string[] {
     for (const l of rest) lines.push(`            ${c.gray(l)}`);
   }
   lines.push(`   ${c.dim('reason')}  ${c.gray(f.reason)}`);
+  if (f.exposure) {
+    const col = f.exposure.outcome === 'exposed' ? c.yellow : f.exposure.outcome === 'not-exposed' ? c.green : c.gray;
+    lines.push(`   ${c.dim('exposure')}  ${col(f.exposure.outcome)} ${c.gray('— ' + f.exposure.reason)}`);
+  }
   // For an `unknown`, name the CATEGORY and the concrete next action, so the
   // analyst is not left with a vague verdict and a paragraph of prose.
   if (f.verdict === 'unknown' && f.unknownReason) {
@@ -280,6 +325,7 @@ function formatFinding(f: ReachabilityFindingFull): string[] {
     );
     lines.push(`   ${c.dim('next step')}  ${c.gray(f.unknownReason.nextStep)}`);
   }
+  if (isStoredReview(f)) lines.push(`   ${c.dim('trust')}  ${c.yellow(STORED_REVIEW_LABEL)}`);
   const siteCount = f.codeContext?.length ?? 0;
   const taintReaches = f.taint?.status === 'reaches';
 
@@ -354,7 +400,8 @@ function formatTaintPath(path: TaintFindingInfo['path'] & object): string[] {
     const connector = i === 0 ? c.dim('◆ ') : c.dim('└▶ ');
     // Three families, so a two-branch ternary silently printed every `promise`
     // hop as `[react state]`.
-    const bridge = n.bridge ? c.dim(`  [${BRIDGE_LABEL[n.bridge]}]`) : '';
+    // A hop that carries its own sentence (the storage key and both sites) shows it instead of the family.
+    const bridge = n.note ? c.dim(`  [${n.note}]`) : n.bridge ? c.dim(`  [${BRIDGE_LABEL[n.bridge]}]`) : '';
     const loc = `${c.cyan(n.file)}${c.dim(`:${n.line >= 0 ? n.line : '?'}`)}`;
     // `line` is the variable's DECLARATION; `callLine` is where it is USED. Say
     // both when they differ, else the use's text would sit under the wrong line.
@@ -432,6 +479,17 @@ function formatTaintReaches(t: TaintFindingInfo, codeContext: CodeSnippet[]): st
     );
   }
 
+  // Review level, additive: sinks only stored data reaches. Never part of the count above.
+  if (t.reviewSinks?.length) {
+    out.push('');
+    out.push(
+      `   ${c.dim('review')}  ${c.yellow(`${t.reviewSinks.length} further sink${t.reviewSinks.length === 1 ? '' : 's'} — ${STORED_REVIEW_LABEL}`)}` +
+        c.dim(`  (source: ${(t.reviewSources ?? []).join('; ')})`),
+    );
+    for (const s of t.reviewSinks.slice(0, MAX_TAINT_SINKS))
+      out.push(`     ${c.bold(s.label || 'call')} ${c.dim('@')} ${c.cyan(s.file)}${c.dim(`:${s.line}`)}`);
+  }
+
   // NOTE: static matches not tied to a tainted sink (e.g. a vulnerable API used
   // internally by an *unrelated* dependency when descending into node_modules)
   // are intentionally NOT dumped here — they were noise in the summary. The full
@@ -498,4 +556,52 @@ function approxDropRemedy(
     default:
       return undefined;
   }
+}
+
+/**
+ * The npm-scripts block: every script context, then each advisory some script
+ * does not prove unreachable. Printed whatever the confirmed cut hides, because
+ * the advisories a script exposes (dev-only, never loaded by the app) are the
+ * ones that cut always hides. Separate from the verdicts above, and says so.
+ */
+export function formatScriptContexts(report: ReachabilityReport): string[] {
+  const contexts = report.contexts ?? [];
+  const exposure = report.scriptExposure ?? [];
+  if (contexts.length === 0) return [];
+  const out: string[] = [];
+  out.push(c.bold('npm scripts') + c.dim(' — separate from the app runtime; never part of the verdicts above'));
+  const w = Math.max(...contexts.map((x) => x.name.length));
+  for (const x of contexts) {
+    const what =
+      x.kind === 'node-script'
+        ? `node ${x.entry ?? ''}`
+        : x.kind === 'bin'
+          ? `${x.binPackage} command` + (x.configNamed?.length ? c.dim(` · config names ${x.configNamed.join(', ')}`) : '')
+          : c.dim(`not followed: ${x.command}`);
+    const closure = x.closure ? c.dim(` · ${x.closure.files} files, ${x.closure.bounded ? 'bounded' : 'unbounded'}`) : '';
+    const server = x.serverLike ? c.yellow(` · looks like a server (${x.serverLike})`) : '';
+    out.push(`  ${x.name.padEnd(w)}  ${what}${closure}${server}`);
+  }
+  if (exposure.length === 0) {
+    out.push(c.dim('  no script loads a vulnerable package outside what the verdicts above cover'));
+  } else {
+    out.push('');
+    for (const e of exposure) {
+      const nm = (x: { context: string }) => x.context.replace(/^script:/, '');
+      const reach = e.contexts.filter((x) => x.verdict === 'reachable');
+      const open = e.contexts.filter((x) => x.verdict === 'unknown' && !x.notAnalysed).map(nm);
+      const skipped = e.contexts.filter((x) => x.notAnalysed);
+      const closed = e.contexts.filter((x) => x.verdict === 'not-reachable').map(nm);
+      const parts: string[] = [];
+      if (reach.length)
+        parts.push(c.bold(c.red(`reachable in ${reach.map((x) => nm(x) + (x.taint?.status === 'reaches' ? ` (input reaches: ${(x.taint.sourceKinds ?? []).join(', ') || 'script input'})` : '')).join(', ')}`)));
+      if (open.length) parts.push(c.yellow(`unknown in ${open.join(', ')}`));
+      if (skipped.length) parts.push(c.dim(`not analysed (${skipped[0]!.notAnalysed}) in ${skipped.map(nm).join(', ')}`));
+      if (closed.length) parts.push(c.dim(`not-reachable in ${closed.join(', ')}`));
+      out.push(`  ${c.bold(e.package)} ${e.advisoryId}  ${c.dim(`app: ${e.appVerdict}`)}  ${parts.join(c.dim(' · '))}`);
+      for (const x of reach) for (const t of x.taint?.trust ?? []) out.push(c.dim(`      ${t}`));
+    }
+  }
+  out.push('');
+  return out;
 }

@@ -1,3 +1,4 @@
+import { fromReportPath } from '../../util/report-paths.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
@@ -140,7 +141,7 @@ export async function classifySinkRuntimes(
   const byFile = new Map<string, { idx: number; line: number }[]>();
   sinkSites.forEach((s, idx) => {
     if (!s.file || s.line < 0) return;
-    const abs = path.isAbsolute(s.file) ? s.file : path.resolve(projectPath, s.file);
+    const abs = fromReportPath(s.file, projectPath);
     let list = byFile.get(abs);
     if (!list) byFile.set(abs, (list = []));
     list.push({ idx, line: s.line });

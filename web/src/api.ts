@@ -11,6 +11,7 @@ import type {
   ProjectWithCounts,
   Scan,
   ScanTrendPoint,
+  WorkspaceTrendPoint,
   ScanDiff,
   SearchResult,
   SinkComment,
@@ -19,6 +20,7 @@ import type {
   VexStatus,
   VulnerabilityRow,
   VulnerableFunctionSpec,
+  AnalysisContexts,
 } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -42,6 +44,9 @@ function postJson<T>(url: string, body: unknown): Promise<T> {
 
 // --- projects ---
 export const listProjects = () => req<ProjectWithCounts[]>('/api/projects');
+/** The whole workspace's vulnerability history — every project's latest scan
+ *  summed at each scan event, oldest first (the chart on the projects page). */
+export const getWorkspaceTrend = () => req<WorkspaceTrendPoint[]>('/api/workspace/trend');
 export const getProject = (id: string) => req<Project>(`/api/projects/${id}`);
 export const createProject = (path: string, name?: string) =>
   postJson<Project>('/api/projects', { path, ...(name ? { name } : {}) });
@@ -75,6 +80,29 @@ export const setMaxIndirections = (id: string, maxIndirections: number | null) =
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ maxIndirections }),
+  });
+
+export const setMaxScopePackages = (id: string, maxScopePackages: number | null) =>
+  req<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxScopePackages }),
+  });
+
+/** Deployment kind / host OS for the exposure checks (null = default). Next analysis. */
+export const setDeployment = (id: string, patch: { deployment?: 'self-hosted' | 'managed' | null; hostOs?: 'windows' | 'linux' | 'macos' | null; scriptAnalysis?: 'analyze' | null; storageSources?: boolean }) =>
+  req<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+
+/** package.json scripts that run in production: analysed as app runtime. Next analysis. */
+export const setRuntimeScripts = (id: string, runtimeScripts: string[]) =>
+  req<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runtimeScripts }),
   });
 
 /** Packages that ARE the app (a micro-frontend's private packages). Next analysis. */
@@ -259,6 +287,10 @@ export const deleteAllGlobalSpecs = () =>
 /** The enriched flow graph for a finding's analysis, plus its own highlight. */
 export const getFindingFlow = (findingId: string) =>
   req<FindingFlowGraph>(`/api/findings/${findingId}/flow`);
+
+/** The npm-script contexts an analysis saw, with per-context verdict counts. */
+export const getAnalysisContexts = (analysisId: string) =>
+  req<AnalysisContexts>(`/api/analyses/${analysisId}/contexts`);
 
 /** The deduplicated debug log of one package analysis. */
 export const getAnalysisLog = (analysisId: string) =>

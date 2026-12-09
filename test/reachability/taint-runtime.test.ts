@@ -104,6 +104,25 @@ function mkGraph(vars: { index: number }[], edges: [number, { index: number }][]
   } as FlowGraph;
 }
 
+describe('taintToAllSinks — a unified sink variable ends the path at the sink, not at its representative', () => {
+  it('returns the sink’s OWN variable as the last hop and chain index', () => {
+    // Jelly's cycle elimination: `member` (the sink's argument) and `rep` (a
+    // parameter elsewhere) hold the same values and share one representative.
+    const source = { index: 1 };
+    const rep = { index: 3 };
+    const member = { index: 2 };
+    const graph = { ...mkGraph([source, rep, member], [[1, rep]]), rep: (v: any) => (v === member ? rep : v) } as FlowGraph;
+    const chains: number[][] = [];
+    const sinkArgs: ({ line: number; col: number; name?: string } | undefined)[] = [];
+    const site = { file: 'a.ts', line: 7, label: 'sink()', vars: [member], args: [{ var: member, line: 7, col: 6, name: 'm' }] };
+    const hits = taintToAllSinks(graph, [source], [site], '/proj', undefined, chains, sinkArgs);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.path).toHaveLength(2);
+    expect(chains).toEqual([[1, 2]]); // source rep, then the sink's own var — not its representative 3
+    expect(sinkArgs).toEqual([{ line: 7, col: 6, name: 'm' }]); // the argument's own location rides along
+  });
+});
+
 describe('taintToAllSinks — runtime scoping', () => {
   const clientVar = { index: 1 };
   const serverVar = { index: 2 };

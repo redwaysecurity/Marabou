@@ -1,0 +1,7 @@
+# Hermetic fixture spec — fast-xml-parser builder serialisation (CVE-2026-41650 shape)
+- advisoryId: TEST-fxp-builder
+  package: fast-xml-parser
+  versionRange: "<4.5.1"
+  vulnerableSymbol: "XMLBuilder.build — serialises attacker-controlled comment/CDATA content"
+  apiPattern:
+    - "call <fast-xml-parser>.XMLBuilder().build"

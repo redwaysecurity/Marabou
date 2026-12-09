@@ -1,7 +1,7 @@
 import { parse } from '@babel/parser';
 import traverseModule from '@babel/traverse';
 import type { Node } from '@babel/types';
-import { emptyFileProbe, probeByRegex, probeVisitors, type FileProbe } from './api-usage-probe.js';
+import { BUNDLER_RUNTIME_RE, emptyFileProbe, probeByRegex, probeVisitors, type FileProbe } from './api-usage-probe.js';
 
 /**
  * Shared import/require extraction used by every module-graph walker
@@ -64,6 +64,8 @@ export interface ExtractedImports {
   hasLocalDynamic: boolean;
   /** The API-usage probe's findings for this file, when a probe was requested. */
   probe?: FileProbe;
+  /** Relative specifiers of worker / service-worker / worklet scripts this file starts (also in `statics`). */
+  workers?: string[];
 }
 
 // Literal import/require specifiers — the same forms across TS/Flow/JS. Used only
@@ -76,6 +78,8 @@ const LITERAL_IMPORT_RES = [
 ];
 // A require(/import( whose first argument char is NOT a quote → a dynamic load.
 const DYNAMIC_CALL_RE = /(?:\brequire|\bimport)\s*\(\s*(?!['")])/;
+
+const WORKER_CONSTRUCTORS = new Set(['Worker', 'SharedWorker']);
 
 /**
  * Babel-parse a module and extract its import/require edges + dynamic-load risk.
@@ -91,7 +95,10 @@ const DYNAMIC_CALL_RE = /(?:\brequire|\bimport)\s*\(\s*(?!['")])/;
 export function extractImports(code: string, probeNames?: Set<string>): ExtractedImports {
   const out: ExtractedImports = { statics: [], hasExternalDynamic: false, hasLocalDynamic: false };
   const probe = probeNames ? emptyFileProbe() : undefined;
-  if (probe) out.probe = probe;
+  if (probe) {
+    out.probe = probe;
+    probe.bundlerRuntime = BUNDLER_RUNTIME_RE.test(code);
+  }
   const ast = parseModule(code);
   if (ast === null) {
     for (const re of LITERAL_IMPORT_RES) {
@@ -100,6 +107,8 @@ export function extractImports(code: string, probeNames?: Set<string>): Extracte
       while ((m = re.exec(code)) !== null) out.statics.push(m[1]!);
     }
     if (DYNAMIC_CALL_RE.test(code)) out.hasExternalDynamic = true;
+    // Unparsable: any worker/service-worker construction is a local load we cannot read.
+    if (/\bnew\s+(?:Shared)?Worker\s*\(|serviceWorker\s*\.\s*register\s*\(|\.addModule\s*\(/.test(code)) out.hasLocalDynamic = true;
     // Unparsable text: the probe falls back to a whole-word scan (over-counts, never under-counts).
     if (probe && probeNames) probeByRegex(code, probeNames, probe);
     return out;
@@ -107,8 +116,44 @@ export function extractImports(code: string, probeNames?: Set<string>): Extracte
   // The probe's visitors ride on the same traversal, so the file is parsed once.
   const extra = probe && probeNames ? probeVisitors(probeNames, probe) : {};
   const importCall = extra.CallExpression;
+  const probeNew = extra.NewExpression;
+  /**
+   * A worker / worklet / service-worker script is CODE THE APP LOADS, by URL
+   * instead of by import: `new Worker(new URL('./w.js', import.meta.url))`,
+   * `navigator.serviceWorker.register('/sw.js')`, `audioWorklet.addModule(x)`.
+   * A relative literal is a static load edge; anything else (an absolute web
+   * path, a variable) is a load of an unknown LOCAL file, so the package is
+   * walked whole. Without this the closure omitted worker files and "proved" a
+   * package only they import was never loaded (corpus COV-workers, 2026-12-07:
+   * six lodash advisories falsely not-reachable).
+   */
+  const workerScript = (arg: any): void => {
+    if (!arg) return;
+    if (arg.type === 'NewExpression' && arg.callee?.type === 'Identifier' && arg.callee.name === 'URL') {
+      const first = arg.arguments?.[0];
+      const base = arg.arguments?.[1];
+      const metaUrl =
+        base?.type === 'MemberExpression' && base.object?.type === 'MetaProperty' && base.property?.type === 'Identifier' && base.property.name === 'url';
+      if (first?.type === 'StringLiteral' && metaUrl && /^\.\.?\//.test(first.value)) {
+        out.statics.push(first.value);
+        (out.workers ??= []).push(first.value);
+      } else out.hasLocalDynamic = true;
+      return;
+    }
+    if (arg.type === 'StringLiteral' && /^\.\.?\//.test(arg.value)) {
+      out.statics.push(arg.value);
+      (out.workers ??= []).push(arg.value);
+      return;
+    }
+    out.hasLocalDynamic = true;
+  };
   traverse(ast, {
     ...extra,
+    NewExpression(p: { node: Node }) {
+      probeNew?.(p);
+      const n = p.node as any;
+      if (n.callee?.type === 'Identifier' && WORKER_CONSTRUCTORS.has(n.callee.name)) workerScript(n.arguments?.[0]);
+    },
     ImportDeclaration(p: { node: Node }) {
       const n = p.node as Extract<Node, { type: 'ImportDeclaration' }>;
       if (n.importKind === 'type' || n.importKind === 'typeof') return; // erased at runtime
@@ -124,10 +169,25 @@ export function extractImports(code: string, probeNames?: Set<string>): Extracte
       if (n.exportKind === 'type') return;
       if (n.source) out.statics.push(n.source.value);
     },
+    // TypeScript `import x = require('y')` loads `y` at runtime; it is neither an
+    // ImportDeclaration nor a `require` CallExpression, so it needs its own case.
+    TSImportEqualsDeclaration(p: { node: Node }) {
+      const n = p.node as any;
+      if (n.importKind === 'type') return;
+      if (n.moduleReference?.type === 'TSExternalModuleReference') out.statics.push(n.moduleReference.expression.value);
+    },
     CallExpression(p: { node: Node; parent?: Node }) {
       importCall?.(p);
       const n = p.node as Extract<Node, { type: 'CallExpression' }>;
       const callee = n.callee;
+      // `navigator.serviceWorker.register(url)` / `<worklet>.addModule(url)`.
+      if (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier') {
+        const m = callee.property.name;
+        const obj: any = callee.object;
+        const onServiceWorker = obj?.type === 'MemberExpression' && obj.property?.type === 'Identifier' && obj.property.name === 'serviceWorker';
+        const onWorklet = obj?.type === 'MemberExpression' && obj.property?.type === 'Identifier' && /worklet$/i.test(obj.property.name);
+        if ((m === 'register' && onServiceWorker) || (m === 'addModule' && onWorklet)) workerScript(n.arguments[0]);
+      }
       const isRequire = callee.type === 'Identifier' && callee.name === 'require';
       const isImport = callee.type === 'Import';
       if (!isRequire && !isImport) return;

@@ -413,3 +413,143 @@ describe('DOM-XSS sink variants + Nuxt/h3 producers (A5)', () => {
     );
   });
 });
+
+describe('G1 middleware-set custom request properties: server-handler context only', () => {
+  let dir: string;
+  beforeAll(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-g1-'));
+  });
+  afterAll(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  async function labels(rel: string, body: string): Promise<string[]> {
+    const file = path.join(dir, rel);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, body, 'utf8');
+    const { hits } = await detectSources([file], { platform: 'web' });
+    return hits.map((h) => h.label);
+  }
+  const middlewareSet = (ls: string[]) => ls.filter((l) => l.includes('(middleware-set)'));
+
+  it('a client helper whose parameter is called `request` is not a server request', async () => {
+    // The Babel `?.` lowering writes `request.fromDate` back onto the object it read
+    // it from: self-referential, and `request` is a UI query object.
+    const ls = await labels(
+      'src/utils/apiFileUpload.js',
+      [
+        "import { GetFilesApi } from './apis';",
+        'const getFilesApi = new GetFilesApi();',
+        'export async function getAllFiles(request) {',
+        '  var _request$fromDate;',
+        '  if (request !== null && request !== void 0 && request.fromDate) {',
+        "    request.fromDate = (_request$fromDate = request.fromDate) === null || _request$fromDate === void 0 ? void 0 : _request$fromDate.replace(/T.*/, '');",
+        '  }',
+        '  return getFilesApi.execute(request);',
+        '}',
+        'export function Accordion({ filterListSelected }) {',
+        '  const load = () => getAllFiles({ ...filterListSelected, page: 1 });',
+        '  return <button onClick={load} />;',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual([]);
+    expect(ls.filter((l) => l.includes('request.fromDate'))).toEqual([]);
+  });
+
+  it('a self-referential write in a REAL middleware is not request-derived either', async () => {
+    const ls = await labels(
+      'server/app.js',
+      [
+        "const express = require('express');",
+        'const app = express();',
+        'app.use((req, res, next) => { req.q = req.q.trim(); next(); });',
+        "app.get('/s', (req, res) => { res.send(req.q); });",
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual([]);
+  });
+
+  it('Express middleware enriching `req` from a header is still a source at the later read', async () => {
+    const ls = await labels(
+      'server/app.js',
+      [
+        "const express = require('express');",
+        'const app = express();',
+        "app.use((req, res, next) => { req.tenant = req.headers['x-tenant']; next(); });",
+        "app.get('/t', (req, res) => { res.send(req.tenant); });",
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual(['req.tenant (middleware-set)']);
+  });
+
+  it('a handler registered BY NAME counts too', async () => {
+    const ls = await labels(
+      'server/app.js',
+      [
+        "const express = require('express');",
+        'const app = express();',
+        'function enrich(req, res, next) { req.tenant = req.query.t; next(); }',
+        'const show = (req, res) => res.send(req.tenant);',
+        'app.use(enrich);',
+        "app.get('/t', show);",
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual(['req.tenant (middleware-set)']);
+  });
+
+  it('a Next.js pages API route handler is a server context', async () => {
+    const ls = await labels(
+      'pages/api/t.ts',
+      [
+        'export default function handler(req, res) {',
+        '  req.tenant = req.query.t;',
+        '  res.send(req.tenant);',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual(['req.tenant (middleware-set)']);
+  });
+
+  it('a route export and a wrapped default export are server contexts', async () => {
+    const ls = await labels(
+      'pages/api/w.ts',
+      [
+        "import { withAuth } from '../../lib/auth';",
+        'const handler = (req, res) => { req.tenant = req.headers.host; res.send(req.tenant); };',
+        'export default withAuth(handler);',
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual(['req.tenant (middleware-set)']);
+    const ls2 = await labels(
+      'app/routes/x.ts',
+      [
+        'export async function loader({ request }) {',
+        "  request.tenant = request.headers.get('x-tenant');",
+        '  return request.tenant;',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls2)).toEqual(['request.tenant (middleware-set)']);
+  });
+
+  it('the same write in an ordinary function of a server file is not a middleware', async () => {
+    const ls = await labels(
+      'pages/api/u.ts',
+      [
+        'function normalize(request) { request.fromDate = request.fromDate.replace(/T.*/, ""); return request; }',
+        'function other(request) { request.tag = request.query.tag; return request.tag; }',
+        'export default function handler(req, res) { res.send(normalize({ fromDate: req.query.d })); }',
+        '',
+      ].join('\n'),
+    );
+    expect(middlewareSet(ls)).toEqual([]);
+  });
+});

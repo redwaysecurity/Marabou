@@ -1,3 +1,4 @@
+import { toReportPath } from '../../util/report-paths.js';
 import type { Verdict } from '../../core/index.js';
 import type { ReachabilityReport } from '../index.js';
 
@@ -136,6 +137,10 @@ export function mergeReachabilityReports(
     );
   }
   if (unresolvedUnknown) jelly.reachableUnresolvedCalls = -1;
+  // One bound per run: every fork got the same option, so the first sub-report
+  // that ran Jelly speaks for all (fast paths carry none).
+  const bounded = reports.find((r) => r.jelly.maxIndirections !== undefined);
+  if (bounded) jelly.maxIndirections = bounded.jelly.maxIndirections;
 
   // Taint meta: only when the pass ran in at least one sub-report.
   const taintReports = reports.map((r) => r.taint).filter((t): t is NonNullable<typeof t> => !!t);
@@ -189,12 +194,30 @@ export function mergeReachabilityReports(
   return {
     project: meta.project,
     generatedAt: new Date().toISOString(),
-    entryPoints:
-      meta.entryPoints.length > 0
-        ? meta.entryPoints
-        : [...new Set(reports.flatMap((r) => r.entryPoints))],
+    // Reports never carry an absolute path besides `project` itself.
+    entryPoints: (meta.entryPoints.length > 0
+      ? meta.entryPoints
+      : [...new Set(reports.flatMap((r) => r.entryPoints))]
+    ).map((e) => toReportPath(e, meta.project)),
     scopeMode: 'include-packages',
     analysisReduced: reports.some((r) => r.analysisReduced),
+    // The widest scope any fork analysed, and whether any was capped — one line
+    // in the summary; the per-package detail is in the scan log.
+    ...(() => {
+      const scopes = reports.map((r) => r.scope).filter((s): s is NonNullable<typeof s> => !!s);
+      if (scopes.length === 0) return {};
+      const capped = scopes.filter((s) => s.capped);
+      const widest = scopes.reduce((a, b) => (b.size > a.size ? b : a));
+      return {
+        scope: {
+          size: widest.size,
+          cap: scopes.find((s) => s.cap !== null)?.cap ?? null,
+          capped: capped.length > 0,
+          dropped: capped.reduce((n, s) => n + s.dropped, 0),
+        },
+        ...(capped.length > 0 ? { reducedReason: 'caller-closure-capped' as const } : {}),
+      };
+    })(),
     includedPackages: [...new Set(meta.includedPackages)].sort(),
     jelly,
     specCount: reports.reduce((n, r) => n + r.specCount, 0),

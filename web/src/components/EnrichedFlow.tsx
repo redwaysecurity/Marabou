@@ -16,6 +16,7 @@ import ReactFlow, {
   type NodeChange,
   type NodeProps,
   type ReactFlowInstance,
+  type EdgeChange,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import type {
@@ -32,9 +33,13 @@ import {
   ON_PATH,
   callEdgeLabel,
   callNodeSignature,
+  CALL_KIND_META,
   DEFINITION_KIND_META,
+  callNodeParts,
   definitionNodeLabel,
   definitionNodeParts,
+  dependencyNodeParts,
+  type KindMeta,
   definitionSpan,
   transformEdgeSpan,
   dependencyEdgeLabel,
@@ -69,6 +74,12 @@ interface Props {
   /** Open a node's source, when it has one; `endLine` spans a function's body. */
   onOpen: (file: string, line?: number, endLine?: number, span?: CodeSpan) => void;
   /**
+   * The reader pressed Delete/Backspace on the selection: hide these ids. The
+   * page owns the hidden set (so it outlives filters, focus and layer switches);
+   * nothing is removed from the graph data.
+   */
+  onHide?: (ids: string[]) => void;
+  /**
    * Edges on THIS finding's path, when the layer cannot tell by its own ids
    * (the dependency layer, whose path is projected from the call layer's).
    */
@@ -97,6 +108,8 @@ interface EdgeLabelData {
   call?: string;
   where?: string;
   color?: string;
+  /** The page's current selection is this edge: its label box is highlighted too. */
+  selected?: boolean;
   /** Opens the code this edge refers to — absent when it points nowhere. */
   open?: () => void;
 }
@@ -125,7 +138,7 @@ function LabelledEdge(props: EdgeProps<EdgeLabelData>) {
           <div
             // `nodrag nopan`: the pointer belongs to the box (click, resize),
             // not to the canvas underneath.
-            className={`flow-edge-label nodrag nopan${d.open ? ' openable' : ''}`}
+            className={`flow-edge-label nodrag nopan${d.open ? ' openable' : ''}${d.selected ? ' selected' : ''}`}
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
               borderColor: d.color,
@@ -164,25 +177,42 @@ const MIN_NODE = { width: 140, height: 44 };
  * file path is exactly what a fixed 196px box cuts short.
  */
 /**
- * A definition box: `file:line` small and muted on top, the datum in the code
- * font, then what it is. Each part has its own look, so the position is never
- * mistaken for code.
+ * A kinded box, on every layer: the KIND and `file:line` small and muted on
+ * top, the datum or function in the code font, then a detail. Each part has its
+ * own look, so the position is never mistaken for code, and the kind's colour
+ * (tint + left bar, set on the node style) says what the box is before its text
+ * is read.
  */
-function DefinitionLabel({ payload }: { payload: DefinitionNodePayload }) {
-  const { where, title, detail, kind } = definitionNodeParts(payload);
-  const meta = DEFINITION_KIND_META[kind];
+function KindLabel({ parts, meta, tooltip }: { parts: { where: string; title: string; detail?: string }; meta: KindMeta; tooltip: string }) {
   return (
-    <div className="def-node" title={definitionNodeLabel(payload)}>
+    <div className="def-node" title={tooltip}>
       <div className="def-node-where">
-        <span className="def-node-kind" style={{ color: meta.accent }}>
+        <span className="def-node-kind" style={{ color: meta.accent }} title={meta.hint}>
           {meta.label}
         </span>
-        <span className="mono">{where}</span>
+        <span className="mono">{parts.where}</span>
       </div>
-      <div className="def-node-title mono">{title}</div>
-      {detail && <div className="def-node-detail">{detail}</div>}
+      <div className="def-node-title mono">{parts.title}</div>
+      {parts.detail && <div className="def-node-detail">{parts.detail}</div>}
     </div>
   );
+}
+
+/** The colour scheme and parts of a box, for the layers that have one (all but the raw value layer). */
+function kinded(n: AnyNode): { parts: { where: string; title: string; detail?: string }; meta: KindMeta } | undefined {
+  if (isDefinition(n)) {
+    const parts = definitionNodeParts(n.payload);
+    return { parts, meta: DEFINITION_KIND_META[parts.kind] };
+  }
+  if (isCall(n)) {
+    const parts = callNodeParts(n);
+    return { parts, meta: CALL_KIND_META[parts.kind] };
+  }
+  if (isDependency(n)) {
+    const parts = dependencyNodeParts(n.payload);
+    return { parts, meta: CALL_KIND_META[parts.kind] };
+  }
+  return undefined;
 }
 
 function ResizableNode({ data, selected }: NodeProps<{ label: ReactNode }>) {
@@ -338,6 +368,7 @@ export function EnrichedFlow({
   techniques,
   onSelect,
   onOpen,
+  onHide,
   pathEdges,
   continuations,
   onContinue,
@@ -400,8 +431,9 @@ export function EnrichedFlow({
       const continuesTo = continuations?.get(n.id);
       // A definition box is drawn in parts — where, the datum, a detail — with
       // the kind's colour, so file:line never reads like code.
-      const text: ReactNode = isDefinition(n) ? <DefinitionLabel payload={n.payload} /> : label(n);
-      const kindMeta = isDefinition(n) ? DEFINITION_KIND_META[n.payload.kind] : undefined;
+      const kind = kinded(n);
+      const text: ReactNode = kind ? <KindLabel parts={kind.parts} meta={kind.meta} tooltip={label(n)} /> : label(n);
+      const kindMeta = kind?.meta;
       const size = resized.current.get(n.id);
       return {
         id: n.id,
@@ -464,12 +496,18 @@ export function EnrichedFlow({
           fontWeight: onPath ? 600 : 400,
           // A node with neighbours left out of the bounded subgraph says so,
           // rather than looking like a leaf.
-          boxShadow: [kindMeta ? `inset 4px 0 0 ${kindMeta.accent}` : '', n.expandable ? 'inset -3px 0 0 var(--line-strong)' : '']
+          // The sink's red ring rides on box-shadow (not `outline`), so the
+          // selection ring — drawn with `outline` by `.react-flow__node.selected`
+          // in styles.css — can never be hidden by it.
+          boxShadow: [
+            role?.kind === 'sink' ? `0 0 0 2px ${ON_PATH}` : '',
+            kindMeta ? `inset 4px 0 0 ${kindMeta.accent}` : '',
+            n.expandable ? 'inset -3px 0 0 var(--line-strong)' : '',
+          ]
             .filter(Boolean)
             .join(', ') || undefined,
           cursor: openable ? 'pointer' : 'default',
           opacity: openable ? 1 : 0.72,
-          outline: role?.kind === 'sink' ? `2px solid ${ON_PATH}` : undefined,
         },
       };
     });
@@ -521,17 +559,22 @@ export function EnrichedFlow({
               onOpen(fromFile, line, site && site.endLine > line && !span ? site.endLine : undefined, span);
             }
           : undefined;
+      const isSelected = selected === e.id;
       return {
         id: e.id,
         source: e.from,
         target: e.to,
         type: 'labelled',
         animated: onPath,
-        data: { ...(text ?? {}), color, ...(open ? { open } : {}) },
+        // Kept in sync with the page's selection: ReactFlow adds `.selected`,
+        // which styles.css turns into the glow every graph shares.
+        selected: isSelected,
+        data: { ...(text ?? {}), color, selected: isSelected, ...(open ? { open } : {}) },
         style: {
           stroke: color,
           // Weight, not colour, marks the path — so origin stays readable on it.
-          strokeWidth: onPath ? 3 : 1.5,
+          // The selected edge gains weight on top, whatever it was.
+          strokeWidth: (onPath ? 3 : 1.5) + (isSelected ? 2 : 0),
           ...(enriched ? { strokeDasharray: '6 4' } : {}),
         },
       };
@@ -548,15 +591,28 @@ export function EnrichedFlow({
   // interrupted drag sticks too.
   const handleNodesChange = useCallback(
     (changes: NodeChange[]) => {
+      // A `remove` is the delete key on the selection: it becomes a HIDE the
+      // page remembers, never a removal ReactFlow would forget on the next
+      // rebuild (and never a change to the graph data).
+      const removed = changes.filter((c) => c.type === 'remove').map((c) => c.id);
+      if (removed.length > 0) onHide?.(removed);
       for (const c of changes) {
         if (c.type === 'position' && c.position) draggedPos.current.set(c.id, c.position);
         if (c.type === 'dimensions' && c.resizing && c.dimensions) resized.current.set(c.id, c.dimensions);
       }
-      onNodesChange(changes);
+      onNodesChange(changes.filter((c) => c.type !== 'remove'));
     },
-    [onNodesChange],
+    [onNodesChange, onHide],
   );
-  const [drawnEdgeEls, setDrawnEdges, onEdgesChange] = useEdgesState(rfEdges);
+  const [drawnEdgeEls, setDrawnEdges, onEdgesChangeRaw] = useEdgesState(rfEdges);
+  const onEdgesChange = useCallback(
+    (changes: EdgeChange[]) => {
+      const removed = changes.filter((c) => c.type === 'remove').map((c) => c.id);
+      if (removed.length > 0) onHide?.(removed);
+      onEdgesChangeRaw(changes.filter((c) => c.type !== 'remove'));
+    },
+    [onEdgesChangeRaw, onHide],
+  );
   useEffect(() => setDrawnNodes(rfNodes), [rfNodes, setDrawnNodes]);
   useEffect(() => setDrawnEdges(rfEdges), [rfEdges, setDrawnEdges]);
 
@@ -614,6 +670,8 @@ export function EnrichedFlow({
         }}
         onEdgeClick={(_e, edge) => onSelect(edge.id)}
         onPaneClick={() => onSelect(undefined)}
+        // Delete or Backspace hides the selection (see handleNodesChange).
+        deleteKeyCode={onHide ? ['Backspace', 'Delete'] : null}
       >
         <Background />
         <Controls showInteractive={false} />

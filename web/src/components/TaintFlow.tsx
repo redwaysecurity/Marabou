@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -8,6 +8,7 @@ import ReactFlow, {
   type Edge,
   type Node,
   type NodeChange,
+  type EdgeChange,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import type { TaintPathNode } from '../types';
@@ -175,19 +176,46 @@ export function TaintFlow({ paths, onSelect }: Props) {
   // interrupted drag sticks too.
   const handleNodesChange = useCallback(
     (changes: NodeChange[]) => {
+      const removed = changes.filter((c) => c.type === 'remove').map((c) => c.id);
+      if (removed.length > 0) setHidden((prev) => new Set([...prev, ...removed]));
       for (const c of changes) {
         if (c.type === 'position' && c.position) draggedPos.current.set(c.id, c.position);
       }
-      onNodesChange(changes);
+      onNodesChange(changes.filter((c) => c.type !== 'remove'));
     },
     [onNodesChange],
   );
-  const [drawnEdgeEls, setDrawnEdges, onEdgesChange] = useEdgesState(rfEdges);
-  useEffect(() => setDrawnNodes(rfNodes), [rfNodes, setDrawnNodes]);
-  useEffect(() => setDrawnEdges(rfEdges), [rfEdges, setDrawnEdges]);
+  const [drawnEdgeEls, setDrawnEdges, onEdgesChangeRaw] = useEdgesState(rfEdges);
+  // Elements the reader hid with Delete/Backspace — a pruning of the drawing
+  // only, kept while the trace is on screen; a hidden node takes its edges.
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const onEdgesChange = useCallback(
+    (changes: EdgeChange[]) => {
+      const removed = changes.filter((c) => c.type === 'remove').map((c) => c.id);
+      if (removed.length > 0) setHidden((prev) => new Set([...prev, ...removed]));
+      onEdgesChangeRaw(changes.filter((c) => c.type !== 'remove'));
+    },
+    [onEdgesChangeRaw],
+  );
+  const shownNodes = useMemo(() => rfNodes.filter((n) => !hidden.has(n.id)), [rfNodes, hidden]);
+  const shownEdges = useMemo(
+    () => rfEdges.filter((e) => !hidden.has(e.id) && !hidden.has(e.source) && !hidden.has(e.target)),
+    [rfEdges, hidden],
+  );
+  useEffect(() => setDrawnNodes(shownNodes), [shownNodes, setDrawnNodes]);
+  useEffect(() => setDrawnEdges(shownEdges), [shownEdges, setDrawnEdges]);
+  useEffect(() => setHidden(new Set()), [paths]);
 
   return (
-    <div className="callgraph" style={{ height: 540 }}>
+    <div className="callgraph" style={{ height: 540, position: 'relative' }}>
+      {hidden.size > 0 && (
+        <div className="flow-hidden-chip">
+          {hidden.size} hidden ·{' '}
+          <button type="button" className="link-btn" onClick={() => setHidden(new Set())}>
+            restore all
+          </button>
+        </div>
+      )}
       <ReactFlow
         nodes={drawnNodes}
         edges={drawnEdgeEls}
@@ -199,6 +227,8 @@ export function TaintFlow({ paths, onSelect }: Props) {
         // Hand-placing nodes is how a branching DAG becomes readable: the lane
         // layout cannot know which of two crossing edges the reader is following.
         nodesDraggable
+        // Delete or Backspace hides the selection (see handleNodesChange).
+        deleteKeyCode={['Backspace', 'Delete']}
         onNodeClick={(_e, node) => {
           const data = node.data as { file: string; line?: number; openable?: boolean };
           if (!data.openable) return; // modeled hop — nothing to open

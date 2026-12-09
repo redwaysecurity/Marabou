@@ -56,6 +56,7 @@ import { VulnerabilityDetector } from '@cs-au-dk/jelly/lib/patternmatching/vulne
 import { getGlobs, getProperties } from '@cs-au-dk/jelly/lib/patternmatching/patternloader.js';
 import { logger } from '../../util/logger.js';
 import { parseDiagnostics, parseDynamicLoadSites, type RunJellyOptions } from './adapter.js';
+import { jellyBasedir, rebaseCallGraph } from './basedir.js';
 import type { JellyCallGraph, JellyMatches, JellyReachable, JellyRunResult } from './types.js';
 
 /**
@@ -88,7 +89,7 @@ function solverCtor(): new () => {
  * mismatch on `ignoreUnresolved` alone already sent one memory comparison astray.
  */
 function applyOptions(opts: RunJellyOptions): void {
-  options.basedir = opts.projectPath;
+  options.basedir = opts.basedir ?? opts.projectPath;
   options.printProgress = false;
   options.tty = false;
   options.ignoreUnresolved = true;
@@ -119,7 +120,9 @@ function applyOptions(opts: RunJellyOptions): void {
   resolveBaseDir();
 }
 
-export async function runJellyInProcess(opts: RunJellyOptions): Promise<FusedJellyResult> {
+export async function runJellyInProcess(optsIn: RunJellyOptions): Promise<FusedJellyResult> {
+  const basedir = optsIn.basedir ?? (await jellyBasedir(optsIn.projectPath));
+  const opts: RunJellyOptions = basedir === optsIn.projectPath ? optsIn : { ...optsIn, basedir };
   applyOptions(opts);
 
   const detector = new VulnerabilityDetector(opts.vulnFile as never);
@@ -167,7 +170,7 @@ export async function runJellyInProcess(opts: RunJellyOptions): Promise<FusedJel
     const log = captured.join('');
     const { analysisErrors, analysisWarnings } = parseDiagnostics(log);
     return {
-      callGraph: JSON.parse(await fs.readFile(cgPath, 'utf8')) as JellyCallGraph,
+      callGraph: rebaseCallGraph(JSON.parse(await fs.readFile(cgPath, 'utf8')) as JellyCallGraph, basedir, opts.projectPath),
       matches: await readJsonOr<JellyMatches>(matchesPath, {}),
       reachable: await readJsonOr<JellyReachable>(reachPath, { packages: [], modules: [] }),
       log,

@@ -30,14 +30,39 @@ import type { TaintFindingInfo } from './taint/index.js';
  */
 export function isConfirmed(f: { verdict: Verdict; taint?: TaintFindingInfo }): boolean {
   return (
-    f.taint?.status === 'reaches' && (f.verdict === 'reachable' || f.verdict === 'used-in-app')
+    f.taint?.status === 'reaches' &&
+    // Reached only from stored data (opt-in storage sources): lower trust, never confirmed.
+    f.taint.trust !== 'stored' &&
+    (f.verdict === 'reachable' || f.verdict === 'used-in-app')
   );
 }
+
+/**
+ * REVIEW level: the vulnerable call is reached ONLY from stored data
+ * (`taint.trust === 'stored'`, localStorage / sessionStorage). Reported and
+ * labelled, never confirmed — it counts toward no exit code.
+ */
+export function isStoredReview(f: { verdict: Verdict; taint?: TaintFindingInfo }): boolean {
+  return (
+    f.taint?.status === 'reaches' &&
+    f.taint.trust === 'stored' &&
+    (f.verdict === 'reachable' || f.verdict === 'used-in-app')
+  );
+}
+
+/** The label every surface shows for a review-level finding. */
+export const STORED_REVIEW_LABEL = 'stored, lower trust — review';
 
 /** A report narrowed to confirmed findings, tagged with how many were hidden. */
 export interface ConfirmedReportView extends ReachabilityReport {
   /** Non-confirmed findings hidden by the cut (0 when showAll). */
   suppressedCount: number;
+  /**
+   * Review-level content, listed whatever the cut hides: findings reached only
+   * from stored data, and findings that reach normally but have further sinks
+   * only stored data reaches (`storedOnlySinks` = how many).
+   */
+  review: { advisoryId: string; package: string; storedOnlySinks?: number }[];
 }
 
 /**
@@ -52,12 +77,20 @@ export interface ConfirmedReportView extends ReachabilityReport {
  * The underlying report is never mutated; `summary` stays complete.
  */
 export function confirmedView(report: ReachabilityReport, showAll: boolean): ConfirmedReportView {
-  if (showAll) return { ...report, suppressedCount: 0 };
+  const review = report.findings
+    .filter((f) => isStoredReview(f) || (f.taint?.reviewSinks?.length ?? 0) > 0)
+    .map((f) => ({
+      advisoryId: f.advisoryId,
+      package: f.package,
+      ...(f.taint?.reviewSinks?.length ? { storedOnlySinks: f.taint.reviewSinks.length } : {}),
+    }));
+  if (showAll) return { ...report, suppressedCount: 0, review };
   const confirmed = report.findings.filter((f) => f.confirmed).map(narrowToTaintSite);
   return {
     ...report,
     findings: confirmed,
     suppressedCount: report.findings.length - confirmed.length,
+    review,
   };
 }
 

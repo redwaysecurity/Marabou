@@ -3,11 +3,11 @@
 # marabou.sh — start/stop the Marabou SCA platform (Postgres + server + web UI).
 #
 # Usage:
-#   scripts/marabou.sh up          # DB + migrations + build web + start server
+#   scripts/marabou.sh up          # DB + migrations + build dist + build web + start server
 #   scripts/marabou.sh down        # stop the server (keeps Postgres + data)
 #   scripts/marabou.sh down --all  # also stop the Postgres container
 #   scripts/marabou.sh restart     # down then up
-#   scripts/marabou.sh rebuild     # rebuild web/dist (running server serves it live)
+#   scripts/marabou.sh rebuild     # rebuild dist/ and web/dist (running server serves web/dist live)
 #   scripts/marabou.sh status      # show server + DB status
 #   scripts/marabou.sh logs        # tail the server log
 #   scripts/marabou.sh db-up       # only ensure Postgres is running + migrated
@@ -22,6 +22,7 @@
 #   PORT (4000)  HOST (127.0.0.1)
 #   DATABASE_URL (postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@localhost:5432/$POSTGRES_DB)
 #   MARABOU_SKIP_WEB_BUILD (unset) — set to 1 to skip building web/dist
+#   MARABOU_SKIP_BUILD (unset)     — set to 1 to skip compiling dist/ (the packaged CLI)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -208,6 +209,16 @@ server_running() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+# Compile the packaged CLI (dist/) so `node dist/cli.js` and the `marabou` binary
+# (package.json `bin`) are never older than the source the server runs from. The
+# server itself runs `src/` through tsx and does not need it; the audit of
+# 2026-12-02 found a dist/ 51 commits behind the docs that pointed at it.
+ensure_dist() {
+  if [ "${MARABOU_SKIP_BUILD:-}" = "1" ]; then return; fi
+  log "compiling the CLI (dist/)…"
+  ( cd "$ROOT" && npm run --silent build )
+}
+
 ensure_web() {
   if [ "${MARABOU_SKIP_WEB_BUILD:-}" = "1" ]; then return; fi
   if [ ! -f "$ROOT/web/dist/index.html" ]; then
@@ -219,6 +230,7 @@ ensure_web() {
 }
 
 web_build() {
+  ensure_dist
   log "building the web UI (web/dist)…"
   ( cd "$ROOT" && npm run --silent web:build )
   if server_running; then
@@ -378,8 +390,18 @@ status() {
 
 # --- CLI ------------------------------------------------------------------
 
+# Bring the global spec library up to date with the bundled examples/ (the seed
+# only fills an EMPTY library): upserts bundled specs that are missing or whose
+# content differs; keeps `enabled` and the user's own uploads. Needs the server.
+specs_sync() {
+  curl -fs -o /dev/null --max-time 2 "http://$HOST:$PORT/" 2>/dev/null \
+    || { err "server is not running at http://$HOST:$PORT — start it first (marabou.sh up)"; exit 1; }
+  curl -fsS -X POST "http://$HOST:$PORT/api/specs/sync" || { err "specs-sync failed"; exit 1; }
+  echo
+}
+
 case "${1:-}" in
-  up)        db_up; server_up ;;
+  up)        db_up; ensure_dist; server_up ;;
   down)      server_down; [ "${2:-}" = "--all" ] && db_down || true ;;
   restart)   server_down; db_up; server_up ;;
   rebuild)   web_build ;;
@@ -389,7 +411,8 @@ case "${1:-}" in
   db-down)   db_down ;;
   db-backup) db_backup "${2:-manual}" ;;
   db-restore) db_restore "${2:-}" ;;
+  specs-sync) specs_sync ;;
   *)
-    err "usage: $0 {up|down [--all]|restart|rebuild|status|logs|db-up|db-down|db-backup|db-restore <file>}"
+    err "usage: $0 {up|down [--all]|restart|rebuild|status|logs|db-up|db-down|db-backup|db-restore <file>|specs-sync}"
     exit 2 ;;
 esac

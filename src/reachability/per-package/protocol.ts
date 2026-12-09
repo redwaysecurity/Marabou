@@ -20,6 +20,12 @@ export interface PackageAnalysisParams {
    * Jelly's scope and is derived from the vulnerable package's dependency path.
    */
   appPackages?: string[];
+  /**
+   * package.json scripts that run in PRODUCTION (`--runtime-scripts`, the project's
+   * runtime scripts): their entry files join the app's entry points. Every other
+   * script is an npm-script context, reported beside the verdict and never in it.
+   */
+  runtimeScripts?: string[];
   /** Pre-filtered specs for this package (already version-gated at derivation). */
   specs: VulnerableFunctionSpec[];
   /** Enable Jelly approximate interpretation (deep analyze). */
@@ -76,6 +82,11 @@ export interface PackageAnalysisParams {
   skipCallGraph?: boolean;
   /** Opt-in: also treat network responses (fetch/axios) as user-input sources. */
   networkSources?: boolean;
+  /** Opt-in: web navigation sinks (MARABOU-DOM-NAVIGATION). */
+  navigationSinks?: boolean;
+  storageSources?: boolean;
+  /** Script-context pass (phase B): argv / env / file-read / stdin are sources. */
+  scriptSources?: boolean;
   /** Optional entry-point overrides (paths relative to project or absolute). */
   entryPoints?: string[];
   /**
@@ -96,6 +107,8 @@ export interface PackageAnalysisParams {
   platform?: Platform;
   /** Bound Jelly's points-to fixpoint (fewer indirections = less memory). */
   maxIndirections?: number;
+  /** The caller closure was capped (`analysisScope`): the fork reports the run reduced for that reason. */
+  scopeCap?: { cap: number; size: number; dropped: number };
   /** Lines of source context around each call site. */
   contextLines?: number;
   /**
@@ -123,6 +136,8 @@ export interface PackageAnalysisParams {
       /** Framework-runtime packages force-loaded into the closure (e.g. `next`) —
        *  sent as an array, rebuilt into a Set child-side. */
       frameworkRuntime?: string[];
+      /** Why each `frameworkRuntime` package was force-added (plain JSON). */
+      frameworkRuntimeWhy?: Record<string, string>;
       /** The API-usage probe (plain JSON already) — evidence for the API-absence proof. */
       apiUsage?: ApiUsageIndex;
     };

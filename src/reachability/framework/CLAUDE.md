@@ -336,7 +336,7 @@ compiled file holds hundreds of `createElement`s).
 ## Frameworks modelled
 
 The `framework:` tags in `registry.ts` are the source of truth — grep it rather
-than trusting a list here. Currently **89 contracts across 19 `framework`
+than trusting a list here. Currently **90 contracts across 19 `framework`
 identifiers**, of which 10 are `RN_PLATFORM_CONTRACTS` and 15 also carry a
 `source` facet (the taint taxonomy derives from those, so one construct is
 declared once). By trigger kind: 45 `jsx-attr`, 26 `call-arg-prop`, 12

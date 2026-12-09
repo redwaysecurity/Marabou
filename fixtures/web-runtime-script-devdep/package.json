@@ -1,0 +1,9 @@
+{
+  "name": "web-runtime-script-devdep",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev:tools": "node scripts/devtools-server.mjs", "build": "esbuild src/main.jsx --bundle --outfile=dist/bundle.js" },
+  "dependencies": { "react": "18.3.1", "react-dom": "18.3.1" },
+  "devDependencies": { "lodash": "4.17.20" }
+}

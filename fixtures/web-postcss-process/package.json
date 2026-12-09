@@ -1,0 +1,2 @@
+{ "name":"web-postcss-process","version":"1.0.0","private":true,
+  "dependencies":{"postcss":"8.5.9","react":"18.3.1","react-dom":"18.3.1"} }

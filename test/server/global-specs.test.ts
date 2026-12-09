@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { VulnerableFunctionSpec } from '../../src/reachability/index.js';
 import { loadSpecsFromPath } from '../../src/reachability/spec/loader.js';
 import { createServer } from '../../src/server/index.js';
-import { seedGlobalSpecs } from '../../src/server/seed-global-specs.js';
+import { seedGlobalSpecs, specDigest, syncGlobalSpecs } from '../../src/server/seed-global-specs.js';
 import { FakeRepo } from './fake-repo.js';
 
 const spec = (pkg: string, advisoryId: string, pattern: string): VulnerableFunctionSpec => ({
@@ -75,7 +75,67 @@ describe('seedGlobalSpecs', () => {
   });
 });
 
+describe('syncGlobalSpecs', () => {
+  it('adds missing bundled specs, replaces rows whose content differs, leaves the rest and `enabled` alone', async () => {
+    const repo = new FakeRepo();
+    await seedGlobalSpecs(repo);
+    const list = await repo.listGlobalSpecs();
+    const [drifted, removed, disabled] = list as [typeof list[0], typeof list[0], typeof list[0]];
+
+    // The library drifts from the bundled files three ways: a row edited away
+    // from the bundled text, a row deleted, a row disabled (content intact).
+    await repo.updateGlobalSpec(drifted.id, { ...drifted.spec, apiPattern: 'call <drift>.away' });
+    await repo.deleteGlobalSpec(removed.id);
+    await repo.setGlobalSpecEnabled(disabled.id, false);
+    // A library-only upload is the user's and must survive.
+    await repo.upsertGlobalSpecs([spec('left-pad', 'GHSA-mine', 'call <left-pad>')], 'uploaded');
+
+    const r = await syncGlobalSpecs(repo);
+    expect(r.added).toEqual([`${removed.package}::${removed.advisoryId}`]);
+    expect(r.updated).toEqual([`${drifted.package}::${drifted.advisoryId}`]);
+    expect(r.overwroteEdited).toEqual(r.updated); // the drifted row was `edited`
+    expect(r.unchanged).toBe(list.length - 2);
+    expect(r.skippedFiles).toEqual([]);
+
+    const after = await repo.listGlobalSpecs();
+    expect(after).toHaveLength(list.length + 1);
+    expect(after.find((s) => s.id === drifted.id)!.spec).toEqual(drifted.spec); // bundled text restored
+    expect(after.find((s) => s.id === disabled.id)).toMatchObject({ enabled: false }); // untouched
+    expect(after.some((s) => s.advisoryId === 'GHSA-mine')).toBe(true);
+
+    // Idempotent: a synced library syncs to nothing.
+    expect(await syncGlobalSpecs(repo)).toMatchObject({ added: [], updated: [], unchanged: list.length });
+  });
+
+  it('hashes a spec by content, not by key order', () => {
+    const a = spec('lodash', 'GHSA-1', 'call <lodash>.template');
+    const b = { apiPattern: a.apiPattern, versionRange: a.versionRange, package: a.package, aliases: [], advisoryId: a.advisoryId } as typeof a;
+    expect(specDigest(a)).toBe(specDigest(b));
+    expect(specDigest(a)).not.toBe(specDigest({ ...a, versionRange: '<10' }));
+  });
+});
+
 describe('global spec routes', () => {
+  it('POST /api/specs/sync fills an empty library from the bundled specs and reports what it did', async () => {
+    const repo = new FakeRepo();
+    const app = createServer({ concurrency: 1, logger: false, serveWeb: false }, { repo });
+    try {
+      const first = await app.inject({ method: 'POST', url: '/api/specs/sync' });
+      expect(first.statusCode).toBe(200);
+      const r = first.json() as { added: string[]; updated: string[]; unchanged: number };
+      expect(r.added.length).toBeGreaterThan(0);
+      expect(r.updated).toEqual([]);
+      expect(r.unchanged).toBe(0);
+      expect((await repo.listGlobalSpecs()).length).toBe(r.added.length);
+
+      const again = (await app.inject({ method: 'POST', url: '/api/specs/sync' })).json() as typeof r;
+      expect(again).toMatchObject({ added: [], updated: [], unchanged: r.added.length });
+    } finally {
+      await app.close();
+    }
+  });
+
+
   it('POST /api/specs/upload imports, GET /api/specs lists, DELETE clears', async () => {
     const app = createServer(
       { concurrency: 1, logger: false, serveWeb: false },

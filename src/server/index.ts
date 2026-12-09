@@ -67,6 +67,8 @@ export interface ServerDeps {
 export interface ServerContext {
   config: ServerConfig;
   queue: JobQueue;
+  /** The fork runner the queue uses — also runs the opt-in script passes (phase B), outside the queue. */
+  forkRunner: ForkRunner;
   repo: Repo;
   osvClient?: OsvClient;
 }
@@ -115,7 +117,8 @@ export function createServer(config: ServerConfig, deps: ServerDeps = {}): Fasti
       .catch(() => {});
   }
 
-  const queue = new JobQueue(deps.forkRunner ?? defaultForkRunner, config.concurrency ?? 1);
+  const forkRunner = deps.forkRunner ?? defaultForkRunner;
+  const queue = new JobQueue(forkRunner, config.concurrency ?? 1);
   // Closing the server must take the analyses down WITH it. Each fork holds a
   // Jelly process group that is detached on purpose — so it survives a signal sent
   // to the server's own group, and would keep running (and burning CPU) long after
@@ -127,6 +130,7 @@ export function createServer(config: ServerConfig, deps: ServerDeps = {}): Fasti
   const ctx: ServerContext = {
     config,
     queue,
+    forkRunner,
     repo,
     ...(osvClient ? { osvClient } : {}),
   };

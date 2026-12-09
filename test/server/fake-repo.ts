@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { analysisContextRows } from '../../src/server/script-contexts.js';
 import type { InventoryReport } from '../../src/core/index.js';
 import type { ReachabilityReport } from '../../src/reachability/index.js';
 import type { VulnerableFunctionSpec } from '../../src/reachability/index.js';
@@ -20,7 +21,8 @@ import type {
   VulnerabilityRow,
 } from '../../src/server/repo.js';
 import type { CodeVersion } from '../../src/server/code-version.js';
-import { buildScanDiff, isConfirmedFinding, mergeEffectiveSpecs } from '../../src/server/repo.js';
+import { buildWorkspaceTrend, type WorkspaceTrendPoint } from '../../src/server/workspace-trend.js';
+import { buildScanDiff, isConfirmedFinding, isStoredReviewFinding, mergeEffectiveSpecs } from '../../src/server/repo.js';
 import {
   deriveVex,
   sinksOfTaint,
@@ -46,6 +48,9 @@ interface StoredFinding {
   codeContext: unknown;
   taint: unknown;
   unknownReason: { cause: string; nextStep: string } | null;
+  provedBy: FindingDetail['provedBy'];
+  contexts: FindingDetail['contexts'];
+  exposure: FindingDetail['exposure'];
   createdAt: number;
 }
 
@@ -101,6 +106,12 @@ export class FakeRepo implements Repo {
       approxTimeoutSec: null,
       approxModuleTimeoutSec: null,
       maxIndirections: null,
+      maxScopePackages: null,
+      runtimeScripts: [],
+      deployment: null,
+      hostOs: null,
+      scriptAnalysis: null,
+      storageSources: true,
       createdAt: new Date().toISOString(),
     };
     this.projects.set(project.id, project);
@@ -124,6 +135,36 @@ export class FakeRepo implements Repo {
   async setMaxIndirections(projectId: string, maxIndirections: number | null): Promise<void> {
     const p = this.projects.get(projectId);
     if (p) this.projects.set(projectId, { ...p, maxIndirections });
+  }
+
+  async setMaxScopePackages(projectId: string, maxScopePackages: number | null): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, maxScopePackages });
+  }
+
+  async setDeployment(projectId: string, deployment: 'self-hosted' | 'managed' | null): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, deployment });
+  }
+
+  async setStorageSources(projectId: string, on: boolean): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, storageSources: on });
+  }
+
+  async setScriptAnalysis(projectId: string, mode: 'analyze' | null): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, scriptAnalysis: mode });
+  }
+
+  async setHostOs(projectId: string, hostOs: 'windows' | 'linux' | 'macos' | null): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, hostOs });
+  }
+
+  async setRuntimeScripts(projectId: string, runtimeScripts: string[]): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, runtimeScripts });
   }
 
   async setAppPackages(projectId: string, appPackages: string[]): Promise<void> {
@@ -254,6 +295,14 @@ export class FakeRepo implements Repo {
       });
   }
 
+  async workspaceTrend(): Promise<WorkspaceTrendPoint[]> {
+    const tagged = [];
+    for (const p of this.projects.values()) {
+      for (const point of await this.scanTrend(p.id)) tagged.push({ ...point, projectId: p.id, projectName: p.name });
+    }
+    return buildWorkspaceTrend(tagged);
+  }
+
   async getScan(scanId: string): Promise<{ meta: ScanMeta; inventory: InventoryReport } | undefined> {
     const s = this.scans.find((x) => x.id === scanId);
     return s ? { meta: scanMetaOf(s), inventory: s.inventory } : undefined;
@@ -293,6 +342,17 @@ export class FakeRepo implements Repo {
     }
     this.scans = this.scans.filter((x) => x.id !== scanId);
     return { ...removed, logNames };
+  }
+
+  async getAnalysisContexts(analysisId: string) {
+    const a = this.analyses.get(analysisId) as { projectId: string; package: string; contexts?: unknown } | undefined;
+    if (!a) return undefined;
+    return {
+      analysisId,
+      projectId: a.projectId,
+      package: a.package,
+      contexts: analysisContextRows(a.contexts, this.findings.filter((f) => f.analysisId === analysisId).map((f) => f.contexts)),
+    };
   }
 
   async getAnalysisLogRef(analysisId: string) {
@@ -361,6 +421,7 @@ export class FakeRepo implements Repo {
     a.flowGraph = (report as { flowGraph?: unknown }).flowGraph ?? null;
     a.jellyStats = report.jelly;
     a.taintMeta = (report as { taint?: unknown }).taint ?? null;
+    (a as { contexts?: unknown }).contexts = (report as { contexts?: unknown }).contexts ?? null;
     for (const f of report.findings) {
       this.findings.push({
         id: randomUUID(),
@@ -380,6 +441,9 @@ export class FakeRepo implements Repo {
         taint: (f as { taint?: unknown }).taint ?? null,
         unknownReason:
           (f as { unknownReason?: { cause: string; nextStep: string } }).unknownReason ?? null,
+        provedBy: ((f as { provedBy?: string }).provedBy as FindingDetail['provedBy']) ?? null,
+        contexts: ((f as { contexts?: unknown }).contexts as FindingDetail['contexts']) ?? null,
+        exposure: ((f as { exposure?: unknown }).exposure as FindingDetail['exposure']) ?? null,
         createdAt: Date.now() + this.findings.length,
       });
       const key = this.triageKey(a.projectId, f.package, f.advisoryId);
@@ -451,10 +515,12 @@ export class FakeRepo implements Repo {
         lastSeenAt: s ? new Date(s.last).toISOString() : analyzedAt,
         taintStatus:
           (f.taint as { status?: 'reaches' | 'no-path' | 'unknown' } | null)?.status ?? null,
-        confirmed:
-          (f.verdict === 'reachable' || f.verdict === 'used-in-app') &&
-          (f.taint as { status?: string } | null)?.status === 'reaches',
+        confirmed: isConfirmedFinding(f.verdict, f.taint),
+        review: isStoredReviewFinding(f.verdict, f.taint),
+        reviewSinks: ((f.taint as { reviewSinks?: unknown[] } | null)?.reviewSinks ?? []).length,
         unknownCause: (f.unknownReason?.cause as VulnerabilityRow['unknownCause']) ?? null,
+        scriptExposure: (f.contexts ?? []).filter((c) => c.verdict !== 'not-reachable').map((c) => c.context),
+        exposure: f.exposure?.outcome ?? null,
       } as VulnerabilityRow);
     }
     out.sort((a, b) => b.analyzedAt.localeCompare(a.analyzedAt));
@@ -494,6 +560,9 @@ export class FakeRepo implements Repo {
       evidenceNodeIds: null,
       taint: f.taint,
       unknownReason: (f.unknownReason as FindingDetail['unknownReason']) ?? null,
+      provedBy: f.provedBy ?? null,
+      contexts: f.contexts ?? null,
+      exposure: f.exposure ?? null,
       callGraph: a?.callGraph ?? null,
       jellyStats: a?.jellyStats ?? null,
       taintMeta: a?.taintMeta ?? null,

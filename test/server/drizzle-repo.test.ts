@@ -132,6 +132,84 @@ describe('DrizzleRepo over pglite (real SQL)', () => {
     expect(okDetail?.unknownReason).toBeNull();
   });
 
+  it('round-trips npm-script contexts: the list names the scripts that do not prove absence, the detail keeps them all', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    const analysisId = await t.repo.createAnalysis(p.id, 'postcss');
+    const contexts = [
+      { context: 'script:build:css', command: 'node scripts/build-css.mjs', kind: 'node-script', verdict: 'unknown', reason: 'loads it' },
+      { context: 'script:codegen', command: 'node scripts/codegen.mjs', kind: 'node-script', verdict: 'not-reachable', reason: 'never loads it', provedBy: 'static-load' },
+    ];
+    await t.repo.completeAnalysis(analysisId, {
+      ...report([
+        { package: 'postcss', advisoryId: 'CVE-BUILD', verdict: 'not-reachable', reason: 'dev-only', aliases: [], contexts },
+        finding('CVE-PLAIN', 'used-in-app', null),
+      ]),
+      contexts: [{ name: 'build:css', command: 'node scripts/build-css.mjs', kind: 'node-script' }],
+    } as unknown as ReachabilityReport);
+    const rows = await t.repo.listVulnerabilities(p.id);
+    const byId = new Map(rows.map((r) => [r.advisoryId, r]));
+    expect(byId.get('CVE-BUILD')?.scriptExposure).toEqual(['script:build:css']);
+    expect(byId.get('CVE-PLAIN')?.scriptExposure).toEqual([]);
+    const detail = await t.repo.getFinding(byId.get('CVE-BUILD')!.findingId);
+    expect(detail?.contexts).toEqual(contexts);
+    expect((await t.repo.getFinding(byId.get('CVE-PLAIN')!.findingId))?.contexts).toBeNull();
+  });
+
+  it('getAnalysisContexts joins the analysis contexts with per-context verdict counts over its findings', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    const analysisId = await t.repo.createAnalysis(p.id, 'postcss');
+    const ctx = (context: string, verdict: string) => ({ context, command: 'node x', kind: 'node-script', verdict, reason: 'r' });
+    await t.repo.completeAnalysis(analysisId, {
+      ...report([
+        { package: 'postcss', advisoryId: 'A', verdict: 'not-reachable', reason: 'dev-only', aliases: [], contexts: [ctx('script:build:css', 'unknown'), ctx('script:codegen', 'not-reachable')] },
+        { package: 'postcss', advisoryId: 'B', verdict: 'not-reachable', reason: 'dev-only', aliases: [], contexts: [ctx('script:build:css', 'unknown'), ctx('script:codegen', 'not-reachable')] },
+        finding('C', 'used-in-app', null),
+      ]),
+      contexts: [
+        { name: 'build:css', command: 'node scripts/build-css.mjs', kind: 'node-script', entry: 'scripts/build-css.mjs', closure: { bounded: true, files: 2, packages: 1 } },
+        { name: 'codegen', command: 'node scripts/codegen.mjs', kind: 'node-script' },
+        { name: 'lint', command: 'eslint .', kind: 'opaque' },
+      ],
+    } as unknown as ReachabilityReport);
+    const out = await t.repo.getAnalysisContexts(analysisId);
+    expect(out?.package).toBe('postcss');
+    expect(out?.contexts.map((c) => [c.name, c.counts])).toEqual([
+      ['build:css', { reachable: 0, unknown: 2, notReachable: 0 }],
+      ['codegen', { reachable: 0, unknown: 0, notReachable: 2 }],
+      ['lint', { reachable: 0, unknown: 0, notReachable: 0 }],
+    ]);
+    expect(out?.contexts[0]?.closure).toEqual({ bounded: true, files: 2, packages: 1 });
+    expect(await t.repo.getAnalysisContexts('00000000-0000-0000-0000-000000000000')).toBeUndefined();
+  });
+
+  it('round-trips exposure: the list projects the outcome, the detail keeps evidence; deployment and hostOs default to null', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    expect(await t.repo.getProject(p.id)).toMatchObject({ deployment: null, hostOs: null, scriptAnalysis: null });
+    await t.repo.setScriptAnalysis(p.id, 'analyze');
+    expect((await t.repo.getProject(p.id))?.scriptAnalysis).toBe('analyze');
+    await t.repo.setDeployment(p.id, 'managed');
+    await t.repo.setHostOs(p.id, 'windows');
+    expect(await t.repo.getProject(p.id)).toMatchObject({ deployment: 'managed', hostOs: 'windows' });
+    const analysisId = await t.repo.createAnalysis(p.id, 'next');
+    const exposure = { outcome: 'not-exposed', features: [{ id: 'image-optimizer', outcome: 'not-exposed', evidence: [{ file: 'next.config.mjs', key: 'images.unoptimized', note: 'off' }] }], reason: 'Not exposed.' };
+    await t.repo.completeAnalysis(analysisId, report([
+      { package: 'next', advisoryId: 'IMG', verdict: 'unknown', reason: 'r', aliases: [], exposure },
+      finding('PLAIN', 'used-in-app', null),
+    ]));
+    const rows = await t.repo.listVulnerabilities(p.id);
+    const by = new Map(rows.map((r) => [r.advisoryId, r]));
+    expect(by.get('IMG')?.exposure).toBe('not-exposed');
+    expect(by.get('PLAIN')?.exposure).toBeNull();
+    expect((await t.repo.getFinding(by.get('IMG')!.findingId))?.exposure).toEqual(exposure);
+  });
+
+  it('runtimeScripts defaults to empty and round-trips', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    expect((await t.repo.getProject(p.id))?.runtimeScripts).toEqual([]);
+    await t.repo.setRuntimeScripts(p.id, ['serve']);
+    expect((await t.repo.getProject(p.id))?.runtimeScripts).toEqual(['serve']);
+  });
+
   /**
    * Provenance: the ANALYSIS-level taint meta carries how deep the data-flow pass
    * looked. Without it on the detail projection the UI cannot tell an app-only
@@ -273,6 +351,18 @@ describe('DrizzleRepo: maxIndirections (real SQL)', () => {
     await t.repo.setMaxIndirections(p.id, 0);
     expect((await t.repo.getProject(p.id))!.maxIndirections).toBe(0);
     expect((await t.repo.listProjects()).find((x) => x.id === p.id)!.maxIndirections).toBe(0);
+  });
+
+  it('round-trips the scope cap, with 0 = no cap surviving the read', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo-scope-cap');
+    expect(p.maxScopePackages).toBeNull();
+    await t.repo.setMaxScopePackages(p.id, 12);
+    expect((await t.repo.getProject(p.id))!.maxScopePackages).toBe(12);
+    expect((await t.repo.listProjects()).find((x) => x.id === p.id)!.maxScopePackages).toBe(12);
+    await t.repo.setMaxScopePackages(p.id, 0);
+    expect((await t.repo.getProject(p.id))!.maxScopePackages).toBe(0);
+    await t.repo.setMaxScopePackages(p.id, null);
+    expect((await t.repo.getProject(p.id))!.maxScopePackages).toBeNull();
   });
 
   it('does not disturb the other project settings', async () => {
@@ -501,8 +591,9 @@ describe('DrizzleRepo: flowGraph (real SQL)', () => {
       nodes: [],
       edges: [],
       traces: [
-        { advisoryId: 'CVE-A', sink: { file: 'src/a.ts', line: 10 }, nodeIds: ['def:0:1#1', 'def:0:9#sink'], edgeIds: ['e1'] },
-        { advisoryId: 'CVE-A', sink: { file: 'src/a.ts', line: 20 }, nodeIds: ['def:0:1#1', 'def:0:19#sink'], edgeIds: ['e2'] },
+        { advisoryId: 'CVE-A', sink: { file: 'src/a.ts', line: 10 }, nodeIds: ['def:0:1#1', 'def:0:9#sink'], edgeIds: ['e1'], steps: { e1: 1 } },
+        { advisoryId: 'CVE-A', sink: { file: 'src/a.ts', line: 20 }, nodeIds: ['def:0:1#1', 'def:0:19#sink'], edgeIds: ['e2'], steps: { e2: 1 } },
+        // A trace persisted before numbering moved onto traces: no `steps`.
         { advisoryId: 'CVE-B', sink: { file: 'src/a.ts', line: 10 }, nodeIds: ['def:0:50#1'], edgeIds: ['e3'] },
       ],
       budget: { nodeCap: 300, edgeCap: 900, hops: 1, truncated: false, omitted: { capped: 0, unlocated: 0, danglingEdges: 0, cappedEdges: 0 } },
@@ -520,9 +611,11 @@ describe('DrizzleRepo: flowGraph (real SQL)', () => {
     const a = rows.find((r) => r.advisoryId === 'CVE-A')!;
     const b = rows.find((r) => r.advisoryId === 'CVE-B')!;
     const flowA = await t.repo.getFindingFlowGraph(a.findingId);
-    // Only the trace of CVE-A's OWN sink (line 10) — not its line-20 trace, not CVE-B's.
-    expect(flowA!.highlight.definition).toEqual({ nodeIds: ['def:0:1#1', 'def:0:9#sink'], edgeIds: ['e1'] });
+    // Only the trace of CVE-A's OWN sink (line 10) — not its line-20 trace, not
+    // CVE-B's — with that trace's step numbers.
+    expect(flowA!.highlight.definition).toEqual({ nodeIds: ['def:0:1#1', 'def:0:9#sink'], edgeIds: ['e1'], steps: { e1: 1 } });
     const flowB = await t.repo.getFindingFlowGraph(b.findingId);
+    // An unnumbered trace yields no `steps` (the web then keeps the edges' own numbers).
     expect(flowB!.highlight.definition).toEqual({ nodeIds: ['def:0:50#1'], edgeIds: ['e3'] });
   });
 
@@ -725,6 +818,20 @@ describe('DrizzleRepo: global spec enabled flag (real SQL)', () => {
   const spec = (advisoryId: string, extra: Record<string, unknown> = {}) =>
     ({ advisoryId, aliases: [], package: 'lodash', versionRange: '<9', apiPattern: 'call <lodash>.template', ...extra }) as never;
 
+  it('serves the library in (package, advisory) order whatever the row order', async () => {
+    // Insertion order is the physical order; an upsert moves a row. Neither may
+    // reach the analysis: the order feeds Jelly's pattern list and, through it,
+    // which match site a finding's evidence path shows.
+    await t.repo.upsertGlobalSpecs([spec('GHSA-Z'), spec('GHSA-A', { package: 'zlib' }), spec('GHSA-M')], 'uploaded');
+    await t.repo.upsertGlobalSpecs([spec('GHSA-Z', { apiPattern: 'call <lodash>.merge' })], 'uploaded');
+    expect((await t.repo.getGlobalSpecs()).map((s) => `${s.package}/${s.advisoryId}`)).toEqual([
+      'lodash/GHSA-M',
+      'lodash/GHSA-Z',
+      'zlib/GHSA-A',
+    ]);
+    expect(await t.repo.deleteAllGlobalSpecs()).toBe(3);
+  });
+
   it('filters disabled specs out of analysis, keeps them listed, and survives re-upload', async () => {
     const p = await t.repo.upsertProject('demo', '/tmp/demo-specs');
     await t.repo.upsertGlobalSpecs([spec('GHSA-A'), spec('GHSA-B')], 'uploaded');
@@ -760,3 +867,124 @@ describe('DrizzleRepo: global spec enabled flag (real SQL)', () => {
     expect((await t.repo.getFinding(row!.findingId))?.description).toBe('template injection');
   });
 });
+
+describe('DrizzleRepo: workspaceTrend (real SQL)', () => {
+  let t: TestDb;
+  beforeEach(async () => {
+    t = await createTestRepo();
+  });
+  afterEach(async () => {
+    await t.close();
+  });
+
+  const inventory = (deps: number, vulnerable: number) =>
+    ({
+      project: '/tmp/ws',
+      generatedAt: new Date().toISOString(),
+      lockfileType: 'npm',
+      dependencyCount: deps,
+      vulnerableCount: vulnerable,
+      dependencies: [],
+    }) as never;
+
+  it('sums every project’s latest scan at each scan event, with the project name joined on', async () => {
+    const a = await t.repo.upsertProject('alpha', '/tmp/ws-a');
+    const b = await t.repo.upsertProject('beta', '/tmp/ws-b');
+    const sa1 = await t.repo.saveScan(a.id, inventory(100, 2));
+    await t.repo.completeAnalysis(
+      await t.repo.createAnalysis(a.id, 'lodash', sa1),
+      report([finding('CVE-1', 'reachable', 'reaches'), finding('CVE-2', 'unknown', null)]),
+    );
+    const sb1 = await t.repo.saveScan(b.id, inventory(40, 1));
+    await t.repo.completeAnalysis(
+      await t.repo.createAnalysis(b.id, 'lodash', sb1),
+      report([finding('CVE-3', 'not-reachable', null)]),
+    );
+    // A re-scanned and re-analysed: its first scan drops out of the sum.
+    const sa2 = await t.repo.saveScan(a.id, inventory(90, 1));
+    await t.repo.completeAnalysis(
+      await t.repo.createAnalysis(a.id, 'lodash', sa2),
+      report([finding('CVE-1', 'not-reachable', null)]),
+    );
+
+    const trend = await t.repo.workspaceTrend();
+    expect(trend.map((p) => p.scanId)).toEqual([sa1, sb1, sa2]);
+    expect(trend.map((p) => p.projectName)).toEqual(['alpha', 'beta', 'alpha']);
+    expect(trend[1]).toMatchObject({
+      projectsScanned: 2,
+      projectsAnalyzed: 2,
+      dependencyCount: 140,
+      vulnerableCount: 3,
+      findingCount: 3,
+      confirmedCount: 1,
+      reachableCount: 1,
+      unknownCount: 1,
+      notReachableCount: 1,
+    });
+    expect(trend[2]).toMatchObject({
+      projectsScanned: 2,
+      dependencyCount: 130,
+      vulnerableCount: 2,
+      findingCount: 2,
+      confirmedCount: 0,
+      reachableCount: 0,
+      notReachableCount: 2,
+    });
+  });
+
+  it('counts the LATEST finding per (package, advisory) within a scan, and ignores undated findings', async () => {
+    const p = await t.repo.upsertProject('gamma', '/tmp/ws-c');
+    const s = await t.repo.saveScan(p.id, inventory(10, 1));
+    await t.repo.completeAnalysis(await t.repo.createAnalysis(p.id, 'lodash', s), report([finding('CVE-1', 'unknown', null)]));
+    await t.repo.completeAnalysis(await t.repo.createAnalysis(p.id, 'lodash', s), report([finding('CVE-1', 'used-in-app', 'reaches')]));
+    const [point] = await t.repo.workspaceTrend();
+    expect(point).toMatchObject({ findingCount: 1, confirmedCount: 1, reachableCount: 1, unknownCount: 0 });
+  });
+
+  it('a scan nobody analysed contributes inventory only, flagged by projectsAnalyzed', async () => {
+    const p = await t.repo.upsertProject('delta', '/tmp/ws-d');
+    await t.repo.saveScan(p.id, inventory(10, 4));
+    const [point] = await t.repo.workspaceTrend();
+    expect(point).toMatchObject({ projectsScanned: 1, projectsAnalyzed: 0, analyzed: false, vulnerableCount: 4, confirmedCount: 0 });
+  });
+
+  it('stored-tier review level: listed with review=true, never confirmed, in no confirmed count; the project setting defaults on', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    expect((await t.repo.getProject(p.id))?.storageSources).toBe(true);
+    await t.repo.setStorageSources(p.id, false);
+    expect((await t.repo.getProject(p.id))?.storageSources).toBe(false);
+    await t.repo.setStorageSources(p.id, true);
+    const analysisId = await t.repo.createAnalysis(p.id, 'lodash');
+    await t.repo.completeAnalysis(analysisId, report([
+      { package: 'lodash', advisoryId: 'STORED', verdict: 'reachable', reason: 'r', aliases: [], taint: { status: 'reaches', trust: 'stored', sources: ['localStorage.getItem() (stored, lower trust)'], reason: 'x' } },
+      finding('DIRECT', 'reachable', 'reaches'),
+      finding('NOFLOW', 'reachable', 'no-path'),
+      { package: 'lodash', advisoryId: 'MIXED', verdict: 'reachable', reason: 'r', aliases: [], taint: { status: 'reaches', sources: [], reason: 'x', sinks: [{ file: 'a.js', line: 1, label: 's', path: [] }], reviewSinks: [{ file: 'a.js', line: 9, label: 's', path: [] }, { file: 'b.js', line: 2, label: 's', path: [] }] } },
+    ]));
+    const by = new Map((await t.repo.listVulnerabilities(p.id)).map((r) => [r.advisoryId, r]));
+    expect([by.get('STORED')?.review, by.get('STORED')?.confirmed, by.get('STORED')?.taintStatus]).toEqual([true, false, 'reaches']);
+    expect([by.get('DIRECT')?.review, by.get('DIRECT')?.confirmed]).toEqual([false, true]);
+    expect([by.get('NOFLOW')?.review, by.get('NOFLOW')?.confirmed]).toEqual([false, false]);
+    // Additive review sinks: the finding stays confirmed and not `review`; the list carries how many.
+    expect([by.get('MIXED')?.review, by.get('MIXED')?.confirmed, by.get('MIXED')?.reviewSinks]).toEqual([false, true, 2]);
+    expect([by.get('DIRECT')?.reviewSinks, by.get('STORED')?.reviewSinks]).toEqual([0, 0]);
+    const proj = (await t.repo.listProjects()).find((x) => x.id === p.id)!;
+    expect(proj.confirmedCount).toBe(2);
+    expect(proj.verdictCounts).toMatchObject({ exploitable: 2, reachable: 2 });
+  });
+
+  it('provedBy round-trips: the static proof behind a not-reachable is on the finding, null elsewhere', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    const analysisId = await t.repo.createAnalysis(p.id, 'lodash');
+    await t.repo.completeAnalysis(analysisId, report([
+      { package: 'lodash', advisoryId: 'API', verdict: 'not-reachable', reason: 'r', aliases: [], provedBy: 'api-absence' },
+      { package: 'lodash', advisoryId: 'LOAD', verdict: 'not-reachable', reason: 'r', aliases: [], provedBy: 'static-load' },
+      finding('PLAIN', 'reachable', 'reaches'),
+    ]));
+    const by = new Map((await t.repo.listVulnerabilities(p.id)).map((r) => [r.advisoryId, r.findingId]));
+    expect((await t.repo.getFinding(by.get('API')!))?.provedBy).toBe('api-absence');
+    expect((await t.repo.getFinding(by.get('LOAD')!))?.provedBy).toBe('static-load');
+    expect((await t.repo.getFinding(by.get('PLAIN')!))?.provedBy).toBeNull();
+  });
+});
+

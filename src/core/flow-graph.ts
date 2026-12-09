@@ -360,8 +360,12 @@ export interface TransformEdgeData {
    */
   opId: string;
   /**
-   * Position of this step along the finding's source→sink trace, 1-based; the
-   * edges of one operation share it. Absent on edges that are history only.
+   * Position of this step along the DISPLAYED finding's source→sink trace,
+   * 1-based; the edges of one operation share it. A VIEW field: an edge is
+   * shared by every trace through it, so the builder never writes a number
+   * here — each trace carries its own in {@link DefinitionTrace.steps} and the
+   * web projects the displayed trace's onto copies of the edges
+   * (`applyTraceSteps`). Absent on edges that are history only.
    */
   seq?: number;
   /** One of several definitions that may reach this read (a branch or loop). */
@@ -377,6 +381,13 @@ export interface DefinitionTrace {
   sink: { file: string; line: number };
   nodeIds: FlowNodeId[];
   edgeIds: string[];
+  /**
+   * Step number of each edge along THIS trace (edge id → 1-based position; the
+   * edges of one operation, and its sibling operands in the history, share a
+   * number). Kept per trace because several advisories over one sink share the
+   * same edge objects. Absent on a graph persisted before numbering moved here.
+   */
+  steps?: Record<string, number>;
 }
 
 export interface DefinitionFlowLayer {

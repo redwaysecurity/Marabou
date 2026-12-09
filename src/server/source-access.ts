@@ -1,3 +1,4 @@
+import { WORKSPACE_PREFIX, isWorkspacePath, workspaceRootOf } from '../util/report-paths.js';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { MarabouError } from '../core/index.js';
@@ -14,6 +15,11 @@ const MAX_FILE_BYTES = 2_000_000;
  * boundary for all source-file access.
  */
 export function resolveWithin(root: string, rel: string): string {
+  // A report path marked `workspace:` names a file of the same repository outside
+  // the project: a sibling workspace member or a dependency hoisted to the
+  // workspace root. Its boundary is the workspace root, derived from the project's
+  // own location — never from the request.
+  if (isWorkspacePath(rel)) return resolveWithin(workspaceRootOf(root), rel.slice(WORKSPACE_PREFIX.length));
   const base = path.resolve(root);
   const abs = path.resolve(base, rel);
   const within = abs === base || abs.startsWith(base + path.sep);

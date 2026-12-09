@@ -1,3 +1,4 @@
+import { jellyBasedir } from '../jelly/basedir.js';
 import { basename } from 'node:path';
 import * as SolverMod from '@cs-au-dk/jelly/lib/analysis/solver.js';
 import { analyzeFiles } from '@cs-au-dk/jelly/lib/analysis/analyzer.js';
@@ -46,6 +47,7 @@ import type {
 const RN_SINK_ADVISORY: Record<RnSinkFinding['kind'], string> = {
   'webview-inject': 'MARABOU-RN-WEBVIEW-INJECT',
   'open-url': 'MARABOU-RN-OPEN-URL',
+  'web-navigation': 'MARABOU-DOM-NAVIGATION',
 };
 
 /** Analyst-facing reason per built-in RN sink class (no sanitizer model). */
@@ -54,6 +56,11 @@ const RN_SINK_REASON: Record<RnSinkFinding['kind'], (n: number) => string> = {
     `User input reaches ${n} WebView JS-injection sink${n === 1 ? '' : 's'} ` +
     `(injectJavaScript / injectedJavaScript) — the embedded web page executes the value. ` +
     `No escaping model: confirm the value is not attacker-controlled (else script injection).`,
+  'web-navigation': (n) =>
+    `User input reaches ${n} navigation sink${n === 1 ? '' : 's'} ` +
+    `(location.href / location.assign / location.replace / window.open) — an attacker-controlled ` +
+    `value can redirect the user to another site or run a javascript: URL. Navigating to user input is ` +
+    `often intended: confirm the target is validated or allowlisted.`,
   'open-url': (n) =>
     `User input reaches ${n} URL-opening sink${n === 1 ? '' : 's'} ` +
     `(Linking.openURL / InAppBrowser.open) — an attacker-controlled URL can open an arbitrary ` +
@@ -152,7 +159,7 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
     const prebuilt = fused || Boolean(input.dataflowArtifact);
     if (!prebuilt) {
       setLogLevel('error');
-      options.basedir = input.projectPath;
+      options.basedir = await jellyBasedir(input.projectPath); // a workspace member is rooted at the workspace root
       options.printProgress = false;
       // The same modeling switches pass 1 runs with (`buildJellyArgs`). Pass 2 must
       // solve the graph pass 1 would have solved: when a value-flow artifact exists
@@ -283,6 +290,7 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
       for (const pk of apiPatternPackages(a.apiPatterns ?? [])) vulnerablePackages.add(pk);
     const detected = await detectSources(input.appFiles, {
       networkSources: input.networkSources,
+      ...(input.storageSources ? { storageSources: true } : {}),
       ...(input.platform ? { platform: input.platform } : {}),
       ...(sinkAliasMethods.size ? { sinkAliasMethods } : {}),
       ...(returnedSinkFactories.size ? { returnedSinkFactories } : {}),
@@ -290,6 +298,12 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
       ...(vulnerablePackages.size ? { vulnerablePackages } : {}),
       ...(input.projectPath ? { projectPath: input.projectPath } : {}),
     });
+    // A script's input is its command line, environment, files and stdin — only
+    // when the pass is rooted at a script (never for the app runtime).
+    if (input.scriptSources) {
+      const { detectScriptSources } = await import('./script-sources.js');
+      detected.hits.push(...(await detectScriptSources(input.appFiles)));
+    }
     applyReactStateBridges(graph, detected.bridges);
     applyBridgeRequests(graph, detected.passThrough);
     applyPromiseBridges(graph, detected.promiseBridges);
@@ -316,6 +330,8 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
     // layer walks the value-flow graph, which a run that will not render it
     // should not pay for.
     const flowChains: number[][] = [];
+    // Parallel to `flowChains`: the reached sink argument's own location (see `SinkSite.args`).
+    const flowSinkArgs: ({ line: number; col: number; name?: string } | undefined)[] = [];
     // The same chains WITH their finding: `taintToAllSinks` pushes one chain per
     // reached sink, in hit order, so zipping right after each call recovers which
     // advisory and which sink a chain belongs to without changing the engine.
@@ -323,7 +339,8 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
     const zipChains = (advisoryId: string, from: number, sinks: { file: string; line: number }[]): void => {
       sinks.forEach((s, i) => {
         const vars = flowChains[from + i];
-        if (vars) flowTraces.push({ advisoryId, sink: { file: s.file, line: s.line }, vars });
+        const arg = flowSinkArgs[from + i];
+        if (vars) flowTraces.push({ advisoryId, sink: { file: s.file, line: s.line, ...(arg ? { arg } : {}) }, vars });
       });
     };
     const flowSinkVars: { index: number; origin: string; label: string; meta?: Record<string, string> }[] = [];
@@ -349,18 +366,13 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
         });
       });
     };
-    for (const adv of input.advisories) {
-      const { vars: sourceVars, labels, runtimes: sourceRuntimes, taxonomies } = resolveSourceVars(
-        graph,
-        detected.hits,
-        adv.sources ?? [],
-      );
+    const sinkSitesOf = (adv: (typeof input.advisories)[number]) => {
       const targets = advisoryTargets.get(adv.advisoryId);
       const autoAliasHits =
         targets && targets.size
           ? detected.autoSinkAliasHits.filter((h) => targets.has(`${h.package}::${h.method}`))
           : [];
-      const sinkSites = [
+      return [
         ...resolveSinkSites(graph, adv.matchLocs, allowedSinkShapes(adv.apiPatterns ?? []), pipeSinkKeys),
         // Extra sinks anchored on declared app wrappers (`Api().GET(url)`).
         ...(adv.sinkAliases?.length ? resolveSinkAliasSites(graph, detected.sinkAliasHits, adv.sinkAliases) : []),
@@ -371,6 +383,14 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
           ? resolveReturnedSinkSites(graph, detected.returnedSinkHits, adv.returnedSinks)
           : []),
       ];
+    };
+    for (const adv of input.advisories) {
+      const { vars: sourceVars, labels, runtimes: sourceRuntimes, taxonomies } = resolveSourceVars(
+        graph,
+        detected.hits,
+        adv.sources ?? [],
+      );
+      const sinkSites = sinkSitesOf(adv);
 
       // PRESENCE-ONLY spec (`import`/`read`/`component`, no `call`): the finding is
       // matched by the package being present, not by a vulnerable call. There is no
@@ -430,6 +450,7 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
         input.projectPath,
         runtimeScope,
         input.flowGraph ? flowChains : undefined,
+        input.flowGraph ? flowSinkArgs : undefined,
       );
       if (input.flowGraph) {
         zipChains(adv.advisoryId, chainsBefore, sinks);
@@ -459,6 +480,68 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
     }
     pt.mark(`per-advisory loop (${input.advisories.length} advisories)`);
 
+    // Stored data (opt-in `storageSources`) is a SECOND, lower-trust tier:
+    // consulted only for an advisory no ordinary source reaches, so nothing that
+    // reaches today changes, and what it adds is marked `trust: 'stored'` — which
+    // the confirmed cut excludes. A value read back from localStorage is input
+    // only if something attacker-controlled wrote it.
+    const storageHits = detected.storageHits ?? [];
+    const stored = storageHits.length ? resolveSourceVars(graph, storageHits, []) : undefined;
+    /** The sinks stored data reaches that are NOT among the ones ordinary sources reach. No flow-graph chains: an additive note. */
+    const storedOnlySinks = (sites: Parameters<typeof taintToAllSinks>[2], ordinary: { file: string; line: number }[]) => {
+      if (!stored || stored.vars.length === 0) return [];
+      const known = new Set(ordinary.map((x) => `${x.file}:${x.line}`));
+      return taintToAllSinks(graph, stored.vars, sites, input.projectPath).filter((x) => !known.has(`${x.file}:${x.line}`));
+    };
+    if (stored && stored.vars.length > 0) {
+      for (const adv of input.advisories) {
+        const cur = perAdvisory[adv.advisoryId];
+        if (!cur || isPresenceOnly(adv.apiPatterns)) continue;
+        const sinkSites = sinkSitesOf(adv);
+        if (sinkSites.length === 0) continue;
+        if (cur.status === 'reaches') {
+          // Ordinary sources already reach: the finding stays exactly as it is, and
+          // the sinks only stored data reaches are reported beside it.
+          const extra = storedOnlySinks(sinkSites, cur.sinks ?? []);
+          if (extra.length > 0) {
+            await attachEnclosingCalls(extra, input.projectPath, callsCache);
+            cur.reviewSinks = extra;
+            cur.reviewSources = stored.labels;
+          }
+          continue;
+        }
+        const chainsBefore = flowChains.length;
+        const sinks = taintToAllSinks(
+          graph,
+          stored.vars,
+          sinkSites,
+          input.projectPath,
+          undefined,
+          input.flowGraph ? flowChains : undefined,
+          input.flowGraph ? flowSinkArgs : undefined,
+        );
+        if (sinks.length === 0) continue;
+        if (input.flowGraph) {
+          zipChains(adv.advisoryId, chainsBefore, sinks);
+          recordFlowSinks(sinkSites);
+          recordFlowSources(stored.vars, stored.taxonomies, stored.labels);
+        }
+        await attachEnclosingCalls(sinks, input.projectPath, callsCache);
+        perAdvisory[adv.advisoryId] = {
+          status: 'reaches',
+          trust: 'stored',
+          sources: stored.labels,
+          sinks,
+          path: sinks[0]!.path,
+          reason:
+            `STORED data (localStorage / sessionStorage) reaches ${sinks.length} vulnerable call site` +
+            `${sinks.length === 1 ? '' : 's'}, and no direct user-input source does. Lower trust: this is ` +
+            'exploitable only if an attacker can write that storage key (another flow of this app, a ' +
+            'same-origin script). Not counted as confirmed.',
+        };
+      }
+    }
+
     // Built-in DOM-XSS (web): user input (client OR server-reflected) reaching a
     // DOM sink is XSS independent of any CVE'd package — a spec-less finding.
     let domXss: TaintFindingInfo | undefined;
@@ -474,6 +557,7 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
           input.projectPath,
           undefined,
           input.flowGraph ? flowChains : undefined,
+          input.flowGraph ? flowSinkArgs : undefined,
         );
         if (input.flowGraph) {
           zipChains('MARABOU-DOM-XSS', chainsBefore, sinks);
@@ -497,15 +581,65 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
       }
     }
 
+    // DOM sinks only stored data reaches, beside a DOM-XSS finding ordinary sources produce.
+    if (domXss && input.platform === 'web' && stored && stored.vars.length > 0) {
+      const extra = storedOnlySinks(resolveDomXssSites(graph, detected.domXssHits), domXss.sinks ?? []);
+      if (extra.length > 0) {
+        await attachEnclosingCalls(extra, input.projectPath, callsCache);
+        domXss.reviewSinks = extra;
+        domXss.reviewSources = stored.labels;
+      }
+    }
+    // The stored tier for DOM-XSS, under the same rule as for advisories: only
+    // when NO ordinary source reaches a DOM sink, and marked `trust: 'stored'`.
+    if (!domXss && input.platform === 'web' && detected.domXssHits.length > 0 && stored && stored.vars.length > 0) {
+      const domSinks = resolveDomXssSites(graph, detected.domXssHits);
+      if (domSinks.length > 0) {
+        const chainsBefore = flowChains.length;
+        const sinks = taintToAllSinks(
+          graph,
+          stored.vars,
+          domSinks,
+          input.projectPath,
+          undefined,
+          input.flowGraph ? flowChains : undefined,
+          input.flowGraph ? flowSinkArgs : undefined,
+        );
+        if (input.flowGraph) {
+          zipChains('MARABOU-DOM-XSS', chainsBefore, sinks);
+          recordFlowSinks(domSinks);
+          recordFlowSources(stored.vars, stored.taxonomies, stored.labels);
+        }
+        if (sinks.length > 0) {
+          await attachEnclosingCalls(sinks, input.projectPath, callsCache);
+          domXss = {
+            status: 'reaches',
+            trust: 'stored',
+            sources: stored.labels,
+            sinks,
+            path: sinks[0]!.path,
+            reason:
+              `STORED data (localStorage / sessionStorage) reaches ${sinks.length} DOM-XSS sink` +
+              `${sinks.length === 1 ? '' : 's'}, and no direct user-input source does. Lower trust: exploitable ` +
+              'only if an attacker can write that storage key. Review level — not counted as confirmed.',
+          };
+        }
+      }
+    }
+
     // Built-in RN sinks (spec-less): user input reaching a WebView JS injection or
     // an untrusted URL open — the RN analog of the DOM-XSS check. One synthetic
     // finding per reaching sink CLASS.
     let rnSinks: RnSinkFinding[] | undefined;
-    if (input.platform !== 'web' && detected.rnSinkHits.length > 0) {
+    // (web navigation sinks ride the same mechanism: hits exist only for the platform that produced them)
+    if (detected.rnSinkHits.length > 0) {
       const { vars: allSources, labels: allLabels } = resolveSourceVars(graph, detected.hits, []);
       if (allSources.length > 0) {
         const out: RnSinkFinding[] = [];
-        for (const kind of ['webview-inject', 'open-url'] as const) {
+        for (const kind of ['webview-inject', 'open-url', 'web-navigation'] as const) {
+          // Navigation to user input is often intended, and a reaching finding is
+          // CONFIRMED by the cut's rule — so this class is opt-in.
+          if (kind === 'web-navigation' && !input.navigationSinks) continue;
           const kindHits = detected.rnSinkHits.filter((h) => h.kind === kind);
           if (kindHits.length === 0) continue;
           const sinkSites = resolveDomXssSites(graph, kindHits);
@@ -518,6 +652,7 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
             input.projectPath,
             undefined,
             input.flowGraph ? flowChains : undefined,
+            input.flowGraph ? flowSinkArgs : undefined,
           );
           if (input.flowGraph) {
             zipChains(RN_SINK_ADVISORY[kind], chainsBefore, sinks);

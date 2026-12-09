@@ -14,7 +14,8 @@ import { runReachability } from '../../src/reachability/index.js';
 const dir = (name: string) =>
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../fixtures', name);
 
-const cases: Array<{ fixture: string; pkg: string; entry?: string }> = [
+/** `specs`: a BUNDLED spec file under `examples/`, when the case pins the spec's own data. */
+const cases: Array<{ fixture: string; pkg: string; entry?: string; specs?: string }> = [
   { fixture: 'web-middleware-req-prop', pkg: 'shell-quote' }, // G1
   { fixture: 'web-derived-member-arg', pkg: 'qs' }, // G2
   { fixture: 'web-void-member-set', pkg: 'lodash' }, // G3
@@ -30,16 +31,24 @@ const cases: Array<{ fixture: string; pkg: string; entry?: string }> = [
   { fixture: 'web-string-replace-cb', pkg: 'lodash' }, // H7 String.replace callback match
   { fixture: 'web-ws-message', pkg: 'js-yaml', entry: 'src/index.js' }, // H8 WebSocket message source
   { fixture: 'web-generator-forof', pkg: 'decode-uri-component' }, // H6 for-of over a generator passthrough
+  { fixture: 'web-returned-sink-import', pkg: 'ajv' }, // returnedSinks: the compiled validator exported from another module
+  { fixture: 'web-library-instance', pkg: 'fast-xml-parser' }, // library-transform through an INSTANCE (`parser.parse(x)`)
+  { fixture: 'web-inline-new', pkg: 'fast-xml-parser' }, // the same, with the instance built INLINE (`new XMLParser().parse(x)`)
+  { fixture: 'web-server-action', pkg: 'lodash' }, // a Server Action's FormData parameter, read with a `|| ''` fallback into a binding
+  { fixture: 'web-server-action-inline', pkg: 'lodash' }, // the `(prevState, formData)` shape, `formData.get()` passed INLINE to the sink
+  { fixture: 'web-postcss-process', pkg: 'postcss', specs: 'CVE-2026-41305.yaml' }, // the CSS enters at `.process()`
+  { fixture: 'web-nanoid-size', pkg: 'nanoid', specs: 'CVE-2026-67213.yaml' }, // the size goes to the RETURNED generator
+  { fixture: 'web-nanoid-nonsecure', pkg: 'nanoid', specs: 'CVE-2026-67214.yaml' }, // same, nanoid/non-secure
 ];
 
 describe('real-world taint flow-pattern gaps (end-to-end with Jelly)', () => {
-  for (const { fixture, pkg, entry } of cases) {
+  for (const { fixture, pkg, entry, specs } of cases) {
     it(
       `${fixture}: user input reaches the ${pkg} sink (confirmed)`,
       async () => {
         const report = await runReachability({
           projectPath: dir(fixture),
-          specsPath: path.join(dir(fixture), 'spec.yaml'),
+          specsPath: specs ? path.resolve(dir(''), '../examples', specs) : path.join(dir(fixture), 'spec.yaml'),
           taint: true,
           platform: 'web',
           ...(entry ? { entryPoints: [path.join(dir(fixture), entry)] } : {}),

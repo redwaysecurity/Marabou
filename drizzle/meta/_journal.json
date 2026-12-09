@@ -148,6 +148,48 @@
       "when": 1789477108017,
       "tag": "0020_careful_madelyne_pryor",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796307241932,
+      "tag": "0021_thin_korg",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796396413841,
+      "tag": "0022_aspiring_molten_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796642585314,
+      "tag": "0023_gorgeous_elektra",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796645104156,
+      "tag": "0024_sparkling_snowbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796664516513,
+      "tag": "0025_cultured_the_santerians",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796816290106,
+      "tag": "0026_abnormal_onslaught",
+      "breakpoints": true
     }
   ]
 }

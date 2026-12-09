@@ -9,11 +9,19 @@ import {
   runReachability,
   DEFAULT_APPROX_TIMEOUT_SEC,
   DEFAULT_APPROX_MODULE_TIMEOUT_SEC,
+  DEFAULT_MAX_INDIRECTIONS,
+  effectiveMaxIndirections,
+  DEFAULT_MAX_SCOPE_PACKAGES,
+  effectiveMaxScopePackages,
 } from './reachability/index.js';
 import { loadSpecsFromPath } from './reachability/spec/loader.js';
 import { runPerPackageReachability } from './reachability/per-package/orchestrator.js';
 import { confirmedView } from './reachability/confirmed.js';
 import { formatReachabilitySummary } from './reachability/report.js';
+import { attachExposure } from './reachability/analysis/next-exposure.js';
+import { analyzeScriptContexts, attachScriptContexts, type ScriptExposure } from './reachability/scripts/contexts.js';
+import { applyPhaseB, DEFAULT_SCRIPT_APPROX_TIMEOUT_SEC, runScriptPhaseB } from './reachability/scripts/phase-b.js';
+import { forkRunner } from './reachability/per-package/fork-runner.js';
 import { logger, setVerbose } from './util/logger.js';
 import { closeScanLog, installScanLog, openScanLog, scanLog } from './util/scan-log.js';
 import { createProgress } from './util/progress.js';
@@ -55,7 +63,7 @@ program
     'Reachability-based SCA for React Native (Hermes) apps. ' +
       'Stage 1: inventory (lockfile + OSV). Stage 2: reachability (call graph via Jelly).',
   )
-  .version('0.1.0')
+  .version('1.1.0')
   .option('-v, --verbose', 'verbose logging to stderr', false)
   .option('--no-progress', 'disable the progress indicator')
   .showHelpAfterError('(run `marabou --help` to see the usage options)')
@@ -213,7 +221,59 @@ program
       'their code is analyzed and their user-input sources/sinks are visible to --taint. ' +
       'Accepts an exact name (@acme/ui) or a scope wildcard (@acme/*).',
   )
-  .option('--max-indirections <n>', 'bound Jelly\'s points-to fixpoint (fewer = less memory)', (v) => parseInt(v, 10))
+  .option(
+    '--scripts <mode>',
+    'npm-script contexts: "contexts" (default) reports what each script loads; "analyze" also runs a Jelly pass ' +
+      'rooted at each script that loads a vulnerable package (reachable / data flow from argv, env, file reads, stdin).',
+    (v: string) => {
+      if (v !== 'contexts' && v !== 'analyze') throw new InvalidArgumentError('expected "contexts" or "analyze"');
+      return v;
+    },
+    'contexts',
+  )
+  .option('--script-approx-timeout <seconds>', 'approx budget per script pass under --scripts analyze (default 30)', (v: string) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 5) throw new InvalidArgumentError('expected an integer >= 5');
+    return n;
+  })
+  .option('--fail-on-script-exposure', 'exit 5 when script input reaches a vulnerable call in an npm script (needs --scripts analyze)')
+  .option(
+    '--deployment <kind>',
+    'how the app is deployed: self-hosted (default, the conservative reading) or managed. ' +
+      'Only "managed" turns advisories that affect self-hosted deployments only into not-exposed; ' +
+      'it is never inferred from the code.',
+    (v: string) => {
+      if (v !== 'self-hosted' && v !== 'managed') throw new InvalidArgumentError('expected "self-hosted" or "managed"');
+      return v;
+    },
+    'self-hosted',
+  )
+  .option('--host-os <os>', 'the production host OS (windows | linux | macos), for advisories that depend on it', (v: string) => {
+    if (v !== 'windows' && v !== 'linux' && v !== 'macos') throw new InvalidArgumentError('expected windows, linux or macos');
+    return v;
+  })
+  .option(
+    '--runtime-scripts <name...>',
+    'package.json scripts that run IN PRODUCTION (a custom server): their entry files are ' +
+      'analysed as app-runtime entries. Every other script is reported separately as an ' +
+      'npm-script context on each finding and never changes the app-runtime verdict.',
+  )
+  .option(
+    '--max-indirections <n>',
+    `bound Jelly's points-to fixpoint (fewer = less memory, marks the run reduced). ` +
+      `Default ${DEFAULT_MAX_INDIRECTIONS}, the same bound the web applies; 0 = unbounded.`,
+    (v) => parseInt(v, 10),
+    DEFAULT_MAX_INDIRECTIONS,
+  )
+  .option(
+    '--max-scope-packages <n>',
+    `cap on each package's analysis scope (its prod path plus the packages that depend on it, ` +
+      `in packages). A hoisted utility's dependents can be a whole library family, and one such package ` +
+      `can take more heap than the run has. Default ${DEFAULT_MAX_SCOPE_PACKAGES}, the same cap the web ` +
+      `applies; 0 = no cap. A capped package is a REDUCED analysis ("no path" reads unknown, never not-reachable).`,
+    (v) => parseInt(v, 10),
+    DEFAULT_MAX_SCOPE_PACKAGES,
+  )
   .option(
     '--concurrency <n>',
     'per-package mode: max concurrent package analyses (default: MARABOU_CONCURRENCY, else ' +
@@ -256,6 +316,18 @@ program
       'required to confirm exploitability; with it off, nothing is confirmed.',
   )
   .option(
+    '--no-storage-sources',
+    'do NOT treat localStorage / sessionStorage reads (getItem) as a taint source. They count by default (matching ' +
+      'the web UI) as a "stored, lower trust" tier, consulted only for a sink no direct source reaches: such a ' +
+      'finding is REVIEW level — reported, labelled, never confirmed, never an exit 3.',
+  )
+  .option(
+    '--navigation-sinks',
+    'also report user input reaching a NAVIGATION sink (location.href =, location.assign/replace, window.open) ' +
+      'as MARABOU-DOM-NAVIGATION. Off by default: navigating to user input is often intended, and a reaching ' +
+      'finding counts as confirmed.',
+  )
+  .option(
     '--no-network-sources',
     'do NOT treat network responses (fetch().json(), axios .data) as user-input ' +
       'sources for taint. They count by default (matching the web UI): the CVEs ' +
@@ -292,15 +364,14 @@ program
   )
   .option(
     '--taint-strategy <how>',
-    'WHERE the deep taint pass runs: "shared" (DEFAULT — one pass after all ' +
-      'packages, over the UNION of their scopes) or "per-package" (one bounded pass ' +
-      'inside each package\'s own fork — the SAME arrangement the web uses, so its ' +
-      'heap is reclaimed on exit and a failure cannot poison the run; implies a deep ' +
-      '--taint-scope). How the graph is obtained is NOT a choice: the value flow ' +
-      'pass 1 serialized is read whenever the scope allows, and a failed export ' +
-      'degrades to a solve on its own. Findings are identical either way — this is a ' +
-      'cost/robustness knob, not a recall one. On measured apps "shared" is faster ' +
-      'and peaks lower, because "per-package" makes every package\'s pass 1 export.',
+    'WHERE the deep taint pass runs: "per-package" (DEFAULT — one bounded pass ' +
+      'inside each package\'s own fork, the SAME arrangement the web uses, so the two ' +
+      'surfaces agree by construction; heap reclaimed on exit, a failure cannot poison ' +
+      'the run; implies a deep --taint-scope) or "shared" (EXPERIMENTAL — one pass ' +
+      'after all packages over the UNION of their scopes; faster and lower-peak, but ' +
+      'with two known gaps measured on the corpus: a source the union artifact fails ' +
+      'to anchor reads `unknown` instead of `no-path`, and dependency-internal sinks ' +
+      'can be missing from its sink list). Verdicts are identical either way.',
   )
   .option(
     '--all',
@@ -329,7 +400,16 @@ program
         timeout?: number;
         analyzePackages?: string[];
         appPackages?: string[];
+        runtimeScripts?: string[];
+        navigationSinks?: boolean;
+        storageSources?: boolean;
+        scripts?: 'contexts' | 'analyze';
+        scriptApproxTimeout?: number;
+        failOnScriptExposure?: boolean;
+        deployment?: 'self-hosted' | 'managed';
+        hostOs?: 'windows' | 'linux' | 'macos';
         maxIndirections?: number;
+        maxScopePackages?: number;
         concurrency?: number;
         approx: boolean;
         approxTimeout: number;
@@ -453,7 +533,8 @@ program
               timeoutSec: opts.timeout,
               includePackages: opts.analyzePackages,
               appPackages: opts.appPackages,
-              maxIndirections: opts.maxIndirections,
+              ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              maxIndirections: effectiveMaxIndirections(opts.maxIndirections),
               approx: opts.approx,
               approxTimeoutSec: opts.approxTimeout,
               // Absent ⇒ the option is never passed and Jelly's own default
@@ -467,6 +548,8 @@ program
               // pass 1 already serialized, rather than solving a second fixpoint.
               dataflowTaint: true,
               networkSources: opts.networkSources,
+              ...(opts.navigationSinks ? { navigationSinks: true } : {}),
+              ...(opts.storageSources !== false ? { storageSources: true } : {}),
               ...(taintScope ? { taintScope } : {}),
               contextLines: opts.context,
               onProgress: progress,
@@ -480,7 +563,9 @@ program
               jellyBin: opts.jellyBin,
               timeoutSec: opts.timeout,
               appPackages: opts.appPackages,
-              maxIndirections: opts.maxIndirections,
+              ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              maxScopePackages: effectiveMaxScopePackages(opts.maxScopePackages),
+              maxIndirections: effectiveMaxIndirections(opts.maxIndirections),
               contextLines: opts.context,
               approx: opts.approx,
               approxTimeoutSec: opts.approxTimeout,
@@ -492,6 +577,8 @@ program
                 : {}),
               taint: opts.taint,
               networkSources: opts.networkSources,
+              ...(opts.navigationSinks ? { navigationSinks: true } : {}),
+              ...(opts.storageSources !== false ? { storageSources: true } : {}),
               ...(taintScope ? { taintScope } : {}),
               ...(taintStrategy ? { taintStrategy } : {}),
               concurrency: opts.concurrency,
@@ -501,6 +588,52 @@ program
       } catch (err) {
         progress.abort();
         throw err;
+      }
+
+      // Framework exposure (Next.js): is the feature each advisory needs enabled
+      // in this project? Additive — attached to the full report, verdicts untouched.
+      try {
+        await attachExposure(report, await loadSpecsFromPath(opts.specs), projectPath, {
+          deployment: opts.deployment ?? 'self-hosted',
+          ...(opts.hostOs ? { hostOs: opts.hostOs } : {}),
+          ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+        });
+      } catch (err) {
+        logger.warn(`exposure checks skipped: ${(err as Error).message}`);
+      }
+
+      let scriptReaches = false;
+      // npm-script contexts: every package.json script analysed with its own
+      // static load closure, reported beside the app-runtime verdict and never
+      // in it. Computed on the FULL report, before the confirmed cut, because the
+      // findings a script exposes (dev-only, never loaded by the app) are exactly
+      // the ones the cut hides.
+      try {
+        const allSpecs = await loadSpecsFromPath(opts.specs);
+        const scripts = await analyzeScriptContexts(projectPath, allSpecs, {
+          ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+          installed: new Set(report.findings.map((f) => f.package)),
+        });
+        let exposure = attachScriptContexts(report, scripts, allSpecs);
+        if (opts.scripts === 'analyze') {
+          // Phase B: a Jelly pass rooted at each script that loads a vulnerable package.
+          const passes = await runScriptPhaseB(scripts, allSpecs, {
+            forkRunner,
+            approxTimeoutSec: opts.scriptApproxTimeout ?? DEFAULT_SCRIPT_APPROX_TIMEOUT_SEC,
+            approx: opts.approx,
+            ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
+            onPass: (p) => (p.failed ? logger.warn(`script analysis ${p.context} × ${p.package} failed: ${p.failed} — reported unknown`) : undefined),
+          });
+          applyPhaseB(report, passes, scripts.projectRoot);
+          exposure = report.findings
+            .filter((f) => f.contexts?.some((c) => c.verdict !== 'not-reachable'))
+            .map((f) => ({ package: f.package, advisoryId: f.advisoryId, appVerdict: f.verdict, contexts: f.contexts! }));
+          scriptReaches = report.findings.some((f) => f.contexts?.some((c) => c.verdict === 'reachable' && c.taint?.status === 'reaches'));
+        }
+        if (exposure.length) (report as { scriptExposure?: ScriptExposure[] }).scriptExposure = exposure;
+        for (const w of scripts.warnings) logger.warn(w);
+      } catch (err) {
+        logger.warn(`npm-script contexts skipped: ${(err as Error).message}`);
       }
 
       // Default cut: only confirmed-exploitable findings (reachable + user input
@@ -523,6 +656,9 @@ program
 
       // CI gate: non-zero exit when there is a confirmed-exploitable finding.
       if (report.confirmedCount > 0) process.exitCode = 3;
+      // A separate, opt-in gate: script input reaches a vulnerable call in an npm
+      // script. Exit 3 (app runtime) takes precedence when both hold.
+      else if (opts.failOnScriptExposure && scriptReaches) process.exitCode = 5;
     },
   );
 

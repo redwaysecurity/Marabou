@@ -11,6 +11,20 @@
 - advisoryId: GHSA-2xp9-vwfh-vxw4
   aliases: []
   package: next
+  exposure:
+    all: [image-optimizer]
+    host: [self-hosted]
+    when:
+      image-optimizer:
+        - versions: "<13.1.0-0"
+          facts: { unoptimized-disables-optimizer: false, export-disables-optimizer: false }
+          note: "neither switch gates /_next/image yet: only images.loader does (v12.3.4 packages/next/server/next-server.ts:401, v13.0.7)"
+        - versions: ">=13.1.0 <13.2.4-0"
+          facts: { unoptimized-disables-optimizer: true, export-disables-optimizer: false }
+          note: "the unoptimized gate appears at v13.1.0 packages/next/server/next-server.ts:410"
+        - versions: ">=13.2.4"
+          facts: { unoptimized-disables-optimizer: true, export-disables-optimizer: true }
+          note: "the output:export gate appears at v13.2.4 packages/next/src/server/next-server.ts:395"
   versionRange: ">=10.0.0 <15.5.24 || >=16.0.0 <16.3.3"
   vulnerableSymbol: "Next.js Image Optimization API (/_next/image → image-optimizer.js → sharp) — RCE via libheif flaws when an AVIF is decoded (CWE-1395)"
   description: |

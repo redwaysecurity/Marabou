@@ -18,7 +18,10 @@ import { CodeViewer } from '../components/CodeViewer';
 import { FlowLegend } from '../components/FlowLegend';
 import {
   ORIGIN_META,
+  applyHidden,
+  applyTraceSteps,
   dependencyHighlight,
+  elementTitle,
   emptyLayerReason,
   focusTrace,
   importContinuations,
@@ -78,6 +81,10 @@ export function FlowGraphView() {
   const [focusLine, setFocusLine] = useState<number | undefined>();
   const [focusEndLine, setFocusEndLine] = useState<number | undefined>();
   const [focusSpan, setFocusSpan] = useState<CodeSpan | undefined>();
+  // Elements the reader hid (Delete, or the Hide button): ids across every
+  // layer, kept for this finding only. Presentation state — the analysis, the
+  // path and the step numbers never change.
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!id) return;
@@ -86,6 +93,7 @@ export function FlowGraphView() {
       .then(([f, d]) => {
         setFlow(f);
         setFinding(d);
+        setHidden(new Set());
         // Open on the data flow when the analysis has one — it is what the page
         // exists to show — else on whichever layer has something to show.
         if (f.graph?.definition?.nodes.length) setLayer('definition');
@@ -104,7 +112,15 @@ export function FlowGraphView() {
           ? graph?.definition
           : graph?.value;
   const allNodes: AnyNode[] = useMemo(() => (active?.nodes as AnyNode[]) ?? [], [active]);
-  const allEdges: FlowEdge[] = useMemo(() => active?.edges ?? [], [active]);
+  // The definition layer's step numbers are the displayed finding's (per trace,
+  // selected by the server); projected onto the edges before anything reads `seq`.
+  const allEdges: FlowEdge[] = useMemo(
+    () =>
+      layer === 'definition'
+        ? applyTraceSteps(active?.edges ?? [], flow?.highlight.definition?.steps)
+        : (active?.edges ?? []),
+    [active, layer, flow],
+  );
   // The finding's path, as `c:` ids — `evidence_node_ids` is a call-graph fact.
   const callPath = useMemo(() => new Set(flow?.highlight.nodeIds ?? []), [flow]);
   // ...projected onto the dependency layer through each edge's `via`.
@@ -136,7 +152,7 @@ export function FlowGraphView() {
     () => importContinuations(graph?.dependency, callPath),
     [graph, callPath],
   );
-  const { nodes, edges } = useMemo(() => {
+  const shown = useMemo(() => {
     if (!focused) return { nodes: allNodes, edges: allEdges };
     // The definition layer's subject is the TRACE; its history is the context the
     // toggle reveals. (Every edge there is Marabou's, so the generic focus rule
@@ -147,6 +163,27 @@ export function FlowGraphView() {
         : focusSubgraph(allNodes, allEdges, highlight);
     return { nodes: f.nodes as AnyNode[], edges: f.edges };
   }, [allNodes, allEdges, highlight, focused, layer, defPath]);
+  // The reader's hide set is applied LAST, on whatever focus and filters left.
+  const { nodes, edges } = useMemo(() => applyHidden(shown.nodes, shown.edges, hidden), [shown, hidden]);
+  const hiddenHere = useMemo(() => {
+    const byId = new Map<string, AnyNode>(allNodes.map((n) => [n.id, n]));
+    const out: { id: string; title: string }[] = [];
+    for (const n of allNodes) if (hidden.has(n.id)) out.push({ id: n.id, title: elementTitle(n, byId) });
+    for (const e of allEdges) if (hidden.has(e.id)) out.push({ id: e.id, title: elementTitle(e, byId) });
+    return out;
+  }, [allNodes, allEdges, hidden]);
+  const hide = useCallback((ids: string[]) => {
+    setHidden((prev) => new Set([...prev, ...ids]));
+    setSelected((cur) => (cur && ids.includes(cur) ? undefined : cur));
+  }, []);
+  const restore = useCallback((id?: string) => {
+    setHidden((prev) => {
+      if (id === undefined) return new Set();
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
   // Chips describe what is ON SCREEN, so they follow the focus.
   const techniques = useMemo(() => techniquesInUse(nodes, edges), [nodes, edges]);
 
@@ -443,6 +480,38 @@ export function FlowGraphView() {
                     </button>
                   </div>
                   <FlowLegend layer={layer} />
+                  {/* Hiding is the reader's own pruning of the drawing: Delete on a
+                      selection, or the button; a chip says what is hidden and gives it
+                      back. Nothing here touches the analysis. */}
+                  {(selected || hiddenHere.length > 0) && (
+                    <div className="flow-hidden-bar">
+                      {selected && (
+                        <button type="button" className="btn-sm secondary" onClick={() => hide([selected])} title="Hide the selected element from this drawing (Delete)">
+                          Hide selected · Del
+                        </button>
+                      )}
+                      {hiddenHere.length > 0 && (
+                        <details className="flow-hidden-list">
+                          <summary>
+                            {hiddenHere.length} hidden ·{' '}
+                            <button type="button" className="link-btn" onClick={(ev) => { ev.preventDefault(); restore(); }}>
+                              restore all
+                            </button>
+                          </summary>
+                          <ul>
+                            {hiddenHere.map((h) => (
+                              <li key={h.id}>
+                                <span className="mono">{h.title}</span>{' '}
+                                <button type="button" className="link-btn" onClick={() => restore(h.id)}>
+                                  restore
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                    </div>
+                  )}
                   {/* One structure in both modes — only classes change — so the
                       graph is never remounted and keeps every hand placement. */}
                   <div
@@ -463,6 +532,7 @@ export function FlowGraphView() {
                     {...(layer === 'definition' && defPath.edges.size > 0 ? { pathEdges: defPath.edges } : {})}
                     {...(layer === 'call' ? { continuations, onContinue: followImport } : {})}
                     onOpen={openSource}
+                    onHide={hide}
                   />
                   {/* Full screen covers the page, so what a click opens has to be
                       inside it: the provenance and the code, beside the graph. */}

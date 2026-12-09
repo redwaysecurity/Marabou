@@ -9,6 +9,7 @@
 - advisoryId: GHSA-673q-mjm6-r5xr
   aliases: []
   package: next
+  exposure: { all: [app-router, use-cache] }
   versionRange: ">=16.0.0 <16.4.1"
   vulnerableSymbol: "Next.js framework runtime — 'use cache' wrapper (use-cache-wrapper.js cache()) result (de)serialization with multiple typed arrays → RCE (CWE-502)"
   description: |

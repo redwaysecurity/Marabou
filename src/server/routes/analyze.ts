@@ -1,16 +1,30 @@
+import { appendBuiltinFindings, runBuiltinChecks, type BuiltinCheckResult } from '../../reachability/builtin-checks.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { runInventory } from '../../inventory/index.js';
 import {
   collectInstalledVersions,
   detectEntryPoints,
   DEFAULT_APPROX_TIMEOUT_SEC,
-  DEFAULT_MAX_INDIRECTIONS,
+  effectiveMaxIndirections,
+  effectiveMaxScopePackages,
 } from '../../reachability/index.js';
 import { computeLoadClosure, type LoadClosure } from '../../reachability/analysis/load-closure.js';
+import {
+  analyzeScriptContexts,
+  attachScriptContexts,
+  detectScriptContexts,
+  type ScriptAnalysis,
+} from '../../reachability/scripts/contexts.js';
 import { resolveAppModuleClosure } from '../../reachability/entrypoints/resolve.js';
+import { resolvePlatform } from '../../reachability/platform.js';
+import type { ReachabilityReport } from '../../reachability/index.js';
+import { attachExposure, type NextFacts } from '../../reachability/analysis/next-exposure.js';
+import { applyPhaseB, runScriptPhaseB } from '../../reachability/scripts/phase-b.js';
+import type { VulnerableFunctionSpec } from '../../reachability/spec/schema.js';
 import { captureCodeVersion } from '../code-version.js';
 import {
-  analysisScopePackages,
+  analysisScope,
+  configNamedPackages,
   devOnlyReport,
   packageScope,
   resolveSpecsForPackage,
@@ -54,11 +68,8 @@ export function maxIndirectionsOption(
   fromRequest: number | undefined,
   fromProject: number | null,
 ): { maxIndirections?: number } {
-  const chosen =
-    typeof fromRequest === 'number' && Number.isInteger(fromRequest) && fromRequest >= 0
-      ? fromRequest
-      : (fromProject ?? DEFAULT_MAX_INDIRECTIONS);
-  return chosen === 0 ? {} : { maxIndirections: chosen };
+  const chosen = effectiveMaxIndirections(fromRequest, fromProject);
+  return chosen === undefined ? {} : { maxIndirections: chosen };
 }
 
 /**
@@ -80,7 +91,7 @@ export function maxIndirectionsOption(
 export function approxModuleTimeoutOption(
   fromRequest: number | undefined,
   fromProject: number | null,
-): { approxModuleTimeoutSec?: number } {
+): { maxScopePackages?: number; approxModuleTimeoutSec?: number } {
   const chosen =
     typeof fromRequest === 'number' && Number.isInteger(fromRequest) && fromRequest >= 0
       ? fromRequest
@@ -99,21 +110,109 @@ const loadClosureByScan = new Map<string, Promise<LoadClosure | null>>();
 /** Keep only the most-recent N scans' closures resident (bounds memory over
  *  uptime — a scan's closure is only needed while its analyses run). */
 const MAX_CACHED_CLOSURES = 8;
-function getLoadClosure(scanId: string, projectPath: string): Promise<LoadClosure | null> {
-  let p = loadClosureByScan.get(scanId);
+function getLoadClosure(
+  scanId: string,
+  projectPath: string,
+  appPackages: string[],
+  runtimeScripts: string[] = [],
+): Promise<LoadClosure | null> {
+  // Keyed by scan AND app scope: the closure descends into the project's own
+  // packages, so a changed `appPackages` is a different closure — and so is a
+  // changed `runtimeScripts` (their entries are app entries, exactly as in the fork).
+  const key = `${scanId}|${appPackages.join(',')}|${runtimeScripts.join(',')}`;
+  let p = loadClosureByScan.get(key);
   if (!p) {
     p = (async () => {
-      const entryPoints = await detectEntryPoints(projectPath);
-      const appFiles = await resolveAppModuleClosure(entryPoints, projectPath);
+      // The platform the fork will use, or detection throws on a web app (the
+      // bare default is React Native) and the swallowed error silently sent every
+      // web project to a full Jelly run — the 2026-12-02 audit found 18 of 22
+      // static-proof findings decided by the fork instead of here.
+      const platform = await resolvePlatform(projectPath);
+      const detected = await detectEntryPoints(projectPath, { platform });
+      // Runtime scripts are app entries on every path — omitting them here would let
+      // this fast path prove "never loaded" for a package only the server script loads.
+      const runtimeEntries = runtimeScripts.length
+        ? (await detectScriptContexts(projectPath, { runtimeScripts })).runtimeEntries
+        : [];
+      const entryPoints = [...new Set([...detected, ...runtimeEntries])];
+      const appFiles = await resolveAppModuleClosure(entryPoints, projectPath, appPackages);
       if (appFiles.length === 0) return null;
       return computeLoadClosure(appFiles, projectPath);
     })().catch(() => null);
-    loadClosureByScan.set(scanId, p);
+    loadClosureByScan.set(key, p);
     // Evict the oldest entries (Map preserves insertion order).
     while (loadClosureByScan.size > MAX_CACHED_CLOSURES) {
       const oldest = loadClosureByScan.keys().next().value;
       if (oldest === undefined) break;
       loadClosureByScan.delete(oldest);
+    }
+  }
+  return p;
+}
+
+/**
+ * The built-in sink checks per scan (DOM-XSS, the RN sinks), for a package that
+ * is decided WITHOUT a forked pass. They are spec-less and normally arrive with a
+ * job's taint pass; a project whose packages are all dev-only or proven never
+ * loaded would otherwise never get them — the CLI's `builtinChecksOnly`, on the
+ * web. Computed once per scan over the app files (the in-house engine, no
+ * Jelly), cached like the load closure. Best-effort: a failure attaches nothing.
+ */
+const builtinChecksByScan = new Map<string, Promise<BuiltinCheckResult | null>>();
+/** Scans for which a forked pass has completed: its own taint pass already carried the built-in checks. */
+const scansWithForkedPass = new Set<string>();
+function getBuiltinChecks(
+  scanId: string,
+  projectPath: string,
+  appPackages: string[],
+  runtimeScripts: string[],
+  opts: { networkSources: boolean; storageSources: boolean },
+): Promise<BuiltinCheckResult | null> {
+  const key = `${scanId}|${appPackages.join(',')}|${runtimeScripts.join(',')}|${opts.networkSources ? 'n' : ''}${opts.storageSources ? 's' : ''}`;
+  let p = builtinChecksByScan.get(key);
+  if (!p) {
+    p = (async () => {
+      const platform = await resolvePlatform(projectPath);
+      const detected = await detectEntryPoints(projectPath, { platform });
+      const runtimeEntries = runtimeScripts.length ? (await detectScriptContexts(projectPath, { runtimeScripts })).runtimeEntries : [];
+      const appFiles = await resolveAppModuleClosure([...new Set([...detected, ...runtimeEntries])], projectPath, appPackages);
+      if (appFiles.length === 0) return null;
+      return runBuiltinChecks({ projectPath, appFiles, platform, networkSources: opts.networkSources, storageSources: opts.storageSources });
+    })().catch(() => null);
+    builtinChecksByScan.set(key, p);
+    while (builtinChecksByScan.size > MAX_CACHED_CLOSURES) {
+      const oldest = builtinChecksByScan.keys().next().value;
+      if (oldest === undefined) break;
+      builtinChecksByScan.delete(oldest);
+    }
+  }
+  return p;
+}
+
+/**
+ * npm-script contexts per scan (item 4, phase A): every package.json script's
+ * own static load closure, probed for the project's effective specs. Cached like
+ * the load closure — the scripts and the installed tree do not change within a
+ * scan — and keyed by the runtime scripts (excluded from the contexts) and the
+ * spec set (the probe). Best-effort: a failure attaches nothing.
+ */
+const scriptAnalysisByScan = new Map<string, Promise<ScriptAnalysis | null>>();
+function getScriptAnalysis(
+  scanKey: string,
+  projectPath: string,
+  runtimeScripts: string[],
+  specs: VulnerableFunctionSpec[],
+  installed: Set<string>,
+): Promise<ScriptAnalysis | null> {
+  const key = `${scanKey}|${runtimeScripts.join(',')}|${specs.length}`;
+  let p = scriptAnalysisByScan.get(key);
+  if (!p) {
+    p = analyzeScriptContexts(projectPath, specs, { runtimeScripts, installed }).catch(() => null);
+    scriptAnalysisByScan.set(key, p);
+    while (scriptAnalysisByScan.size > MAX_CACHED_CLOSURES) {
+      const oldest = scriptAnalysisByScan.keys().next().value;
+      if (oldest === undefined) break;
+      scriptAnalysisByScan.delete(oldest);
     }
   }
   return p;
@@ -127,7 +226,7 @@ function getLoadClosure(scanId: string, projectPath: string): Promise<LoadClosur
  * GET /api/analyze/:jobId/events streams progress + the final report over SSE.
  */
 export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext): void {
-  app.post<{ Body: { projectId?: string; package?: string; advisoryIds?: string[]; networkSources?: boolean; approxTimeoutSec?: number; approxModuleTimeoutSec?: number; maxIndirections?: number; scanId?: string; taintScope?: string } }>('/api/analyze', async (req, reply) => {
+  app.post<{ Body: { projectId?: string; package?: string; advisoryIds?: string[]; networkSources?: boolean; approxTimeoutSec?: number; maxScopePackages?: number; approxModuleTimeoutSec?: number; maxIndirections?: number; scanId?: string; taintScope?: string } }>('/api/analyze', async (req, reply) => {
     const root = await requireProjectRoot(ctx.repo, req.body?.projectId, reply);
     if (root === undefined) return;
     const projectId = req.body!.projectId!;
@@ -206,6 +305,75 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
         });
       }
 
+      const projectSettings = await ctx.repo.getProject(projectId);
+      const runtimeScripts = projectSettings?.runtimeScripts ?? [];
+      const installedNames = new Set(inventory.dependencies.map((d) => d.name));
+      let exposureFacts: NextFacts | undefined;
+      /**
+       * A package decided statically gets no taint pass, so the report it produces
+       * carries no built-in finding. Add them — unless a forked pass of this scan
+       * already did (its deeper result stands), or another package's analysis of
+       * the scan already holds one.
+       */
+      const withBuiltins = async <R extends ReachabilityReport>(report: R): Promise<R> => {
+        try {
+          if (!scanId || scansWithForkedPass.has(scanId)) return report;
+          // Already brought by ANOTHER package's analysis of this scan (a forked pass
+          // before a restart, or an earlier fast path): that one stands. A re-run of
+          // THIS package replaces its own earlier result, so it carries them again.
+          for (const row of (await ctx.repo.listVulnerabilities(projectId, { scanId })).filter((r) => r.advisoryId.startsWith('MARABOU-'))) {
+            const owner = await ctx.repo.getFinding(row.findingId);
+            const ownerPackage = owner ? (await ctx.repo.getAnalysisContexts(owner.analysisId))?.package : undefined;
+            if (ownerPackage !== pkg) return report;
+          }
+          const result = await getBuiltinChecks(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts, {
+            networkSources: req.body?.networkSources !== false,
+            storageSources: projectSettings?.storageSources !== false,
+          });
+          // A copy per report: the cached findings are shared by every package of the scan.
+          if (result) appendBuiltinFindings(report, { ...result, findings: structuredClone(result.findings) });
+        } catch {
+          /* best-effort: the built-in checks never cost the analysis */
+        }
+        return report;
+      };
+      /** Attach the npm-script contexts to a report before it is persisted (additive only). */
+      const withContexts = async <R extends ReachabilityReport>(report: R): Promise<R> => {
+        try {
+          const a = await getScriptAnalysis(scanId ?? `adhoc:${projectId}`, root, runtimeScripts, curated, installedNames);
+          if (a) {
+            attachScriptContexts(report, a, curated);
+            // Phase B, opt-in per project: a forked pass per script that loads THIS
+            // job's package. Outside the queue (it belongs to this job), and a pass
+            // that dies is that context's unknown — never this analysis's failure.
+            if (projectSettings?.scriptAnalysis === 'analyze') {
+              const passes = await runScriptPhaseB(a, curated, { forkRunner: ctx.forkRunner, onlyPackages: new Set([pkg]), concurrency: 1 });
+              applyPhaseB(report, passes, a.projectRoot);
+            }
+          }
+        } catch {
+          /* best-effort: contexts never cost the analysis */
+        }
+        // Framework exposure (Next.js): same rule — additive, on every path that
+        // produces a finding, and never at the cost of the analysis.
+        try {
+          exposureFacts = await attachExposure(
+            report,
+            curated,
+            root,
+            {
+              deployment: projectSettings?.deployment ?? 'self-hosted',
+              ...(projectSettings?.hostOs ? { hostOs: projectSettings.hostOs } : {}),
+              ...(runtimeScripts.length ? { runtimeScripts } : {}),
+            },
+            exposureFacts,
+          );
+        } catch {
+          /* best-effort */
+        }
+        return report;
+      };
+
       /**
        * A log file for an analysis that short-circuits without forking a worker.
        *
@@ -248,14 +416,19 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
 
       // Dev-only dependencies never ship in the runtime bundle → definitively
       // not-reachable. Answer from Stage-1 scope, no Jelly run (fast + sound).
-      if (packageScope(inventory, pkg) === 'dev') {
+      // NOT when the app's load closure contains the package: a devDependency that a
+      // declared runtime script — or the app itself — imports does run at runtime.
+      // The closure is rooted at the app entries plus the runtime scripts' entries.
+      const runtimeClosure = scanId ? await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts) : null;
+      const loadedAtRuntime = runtimeClosure?.loadedPackages.has(pkg) === true;
+      if (!loadedAtRuntime && packageScope(inventory, pkg) === 'dev') {
         const logName = await shortCircuitLog(
           `"${pkg}" is a dev-only dependency — it never ships in the runtime bundle, so it ` +
             'is not-reachable by construction. No Jelly analysis was run.',
           { package: pkg, decidedBy: 'stage-1 dependency scope', jellyRuns: 0 },
         );
         const analysisId = await ctx.repo.createAnalysis(projectId, pkg, scanId, logName);
-        await ctx.repo.completeAnalysis(analysisId, devOnlyReport(inventory, pkg, root));
+        await ctx.repo.completeAnalysis(analysisId, await withContexts(await withBuiltins(devOnlyReport(inventory, pkg, root))));
         return reply.code(200).send({ analysisId, done: true, package: pkg });
       }
 
@@ -267,7 +440,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
       // hoisted up front so an unloadable package finishes in seconds instead of
       // minutes.
       if (scanId) {
-        const closure = await getLoadClosure(scanId, root);
+        const closure = await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts);
         if (closure?.bounded && !closure.loadedPackages.has(pkg)) {
           const logName = await shortCircuitLog(
             `The app's static load closure is BOUNDED and does not contain "${pkg}", so nothing ` +
@@ -284,7 +457,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
           const analysisId = await ctx.repo.createAnalysis(projectId, pkg, scanId, logName);
           await ctx.repo.completeAnalysis(
             analysisId,
-            staticLoadNotReachableReport(pkg, root, specs, installedVersions.get(pkg) ?? []),
+            await withContexts(await withBuiltins(staticLoadNotReachableReport(pkg, root, specs, installedVersions.get(pkg) ?? []))),
           );
           return reply.code(200).send({ analysisId, done: true, package: pkg });
         }
@@ -305,11 +478,25 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
       } catch {
         reverseDeps = undefined;
       }
-      const includePackages = analysisScopePackages(inventory, reverseDeps, pkg);
       // A micro-frontend's private packages ARE the app: without descending into them
       // the closure sees only the shell and taint finds no sources at all.
       const projectRow = await ctx.repo.getProject(projectId);
       const appPackages = projectRow?.appPackages ?? [];
+      // The scope decision, the same three steps the CLI orchestrator takes: prod
+      // path ∪ callers, callers the bounded load closure omits pruned (config-named
+      // ones kept), the rest capped by request > project > default.
+      const scope = analysisScope(inventory, reverseDeps, pkg, {
+        loadClosure: scanId ? await getLoadClosure(scanId, root, appPackages, runtimeScripts) : null,
+        configNamed: await configNamedPackages(root, inventory),
+        ...(() => {
+          const cap = effectiveMaxScopePackages(
+            typeof req.body?.maxScopePackages === 'number' ? req.body.maxScopePackages : undefined,
+            projectRow?.maxScopePackages ?? null,
+          );
+          return cap === undefined ? {} : { cap };
+        })(),
+      });
+      const includePackages = scope.packages;
       // Named before the row exists (the id is generated by the insert), so the
       // worker can be told where to write before anything can fail.
       const logName = `${randomUUID()}.ndjson`;
@@ -320,11 +507,15 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
           projectPath: root,
           package: pkg,
           includePackages,
+          ...(scope.capped && scope.cap !== undefined
+            ? { scopeCap: { cap: scope.cap, size: scope.packages.length, dropped: scope.dropped.length } }
+            : {}),
           // The WORKER writes it, in its own process. That is what makes the log
           // survive a heap abort: nothing is buffered here waiting for a report
           // that will never arrive.
           logFile,
           appPackages,
+          ...(runtimeScripts.length ? { runtimeScripts } : {}),
           specs,
           approx: true,
           // Precedence: this request > the project's saved budget > the built-in
@@ -366,9 +557,15 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
           // class this tool exists to find. `!== false`, not `=== true`, so a
           // caller must send `false` to opt OUT; omitting the field now means ON.
           networkSources: req.body?.networkSources !== false,
+          // The stored tier (review level), ON unless the project opted out — the CLI's --no-storage-sources.
+          ...(projectRow?.storageSources !== false ? { storageSources: true } : {}),
         },
         {
-          onResult: (report) => ctx.repo.completeAnalysis(analysisId, report),
+          onResult: async (report) => {
+            // This job's own taint pass carried the built-in checks: fast paths of the scan stop adding them.
+            if (scanId) scansWithForkedPass.add(scanId);
+            return ctx.repo.completeAnalysis(analysisId, await withContexts(report));
+          },
           onError: (message) => ctx.repo.failAnalysis(analysisId, message),
         },
       );

@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../index.js';
 import { parseSingleSpec, parseSpecsContent } from '../project-specs.js';
+import { syncGlobalSpecs } from '../seed-global-specs.js';
 import { sendError } from './util.js';
 
 /**
@@ -9,6 +10,9 @@ import { sendError } from './util.js';
  * overrides the global one at analysis time; see repo.getEffectiveSpecs).
  *  - GET    /api/specs            → list.
  *  - POST   /api/specs/upload     → import a YAML/JSON spec file.
+ *  - POST   /api/specs/sync       → upsert the bundled `examples/` specs that are
+ *    missing or whose content differs from the library row (`SpecSyncResult`);
+ *    the seed only ever fills an EMPTY library.
  *  - PUT    /api/specs/:specId    → replace one spec.
  *  - PATCH  /api/specs/:specId    → { enabled } — a disabled spec stays in the
  *    library but is not used by deep analysis nor offered in its spec picker.
@@ -34,6 +38,14 @@ export function registerGlobalSpecsRoutes(app: FastifyInstance, ctx: ServerConte
       const specs = parseSpecsContent(content);
       const count = await ctx.repo.upsertGlobalSpecs(specs, 'uploaded');
       return reply.code(201).send({ imported: count });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/specs/sync', async (_req, reply) => {
+    try {
+      return await syncGlobalSpecs(ctx.repo, (msg) => app.log.info(msg));
     } catch (err) {
       return sendError(reply, err);
     }

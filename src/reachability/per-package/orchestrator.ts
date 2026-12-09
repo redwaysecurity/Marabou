@@ -1,3 +1,4 @@
+import { appendBuiltinFindings, runBuiltinChecks } from '../builtin-checks.js';
 import os from 'node:os';
 import path from 'node:path';
 import { promises as fs, rmSync } from 'node:fs';
@@ -14,11 +15,13 @@ import {
   applyTaintPass,
   collectInstalledVersions,
   detectEntryPoints,
+  EntryPointError,
   ensureNodeModules,
   isApplicable,
   loadSpecsFromPath,
   type ReachabilityReport,
   type VulnerableFunctionSpec,
+  withRuntimeScriptEntries,
 } from '../index.js';
 import { runJelly } from '../jelly/adapter.js';
 import { confirmedCount, isConfirmed } from '../confirmed.js';
@@ -28,6 +31,7 @@ import { computeLoadClosure, type LoadClosure } from '../analysis/load-closure.j
 import { apiProbeFor } from '../analysis/api-absence.js';
 import { detectProjectFeatures, type ProjectFeatures } from '../analysis/project-features.js';
 import { resolveAppModuleClosure } from '../entrypoints/resolve.js';
+import { withWorkerEntries } from '../entrypoints/workers.js';
 import { resolvePlatform, type Platform } from '../platform.js';
 import { forkRunner as defaultForkRunner, type ForkRunner } from './fork-runner.js';
 import { mergeReachabilityReports } from './merge.js';
@@ -37,7 +41,11 @@ import {
   devOnlyReportFromSpecs,
   packageScopeByName,
   staticLoadNotReachableReport,
+  resolveSpecsForPackage,
+  analysisScope,
+  configNamedPackages,
 } from './scope.js';
+import { noEntryPointsReport } from '../analysis/no-entry-report.js';
 import { buildReverseDependencyEdges, type ReverseDepEdges } from '../dep-graph.js';
 
 export interface PerPackageOptions {
@@ -53,8 +61,12 @@ export interface PerPackageOptions {
   jellyBin?: string;
   timeoutSec?: number;
   maxIndirections?: number;
+  /** Cap on each package's analysis scope (`analysisScope`); undefined = no cap. */
+  maxScopePackages?: number;
   contextLines?: number;
   appPackages?: string[];
+  /** package.json scripts that run in production: their entries join the app's (`--runtime-scripts`). */
+  runtimeScripts?: string[];
   approx?: boolean;
   /** Wall-clock budget (seconds) for the --approx pass before falling back. */
   approxTimeoutSec?: number;
@@ -62,6 +74,9 @@ export interface PerPackageOptions {
   approxModuleTimeoutSec?: number;
   taint?: boolean;
   networkSources?: boolean;
+  /** Opt-in: web navigation sinks (MARABOU-DOM-NAVIGATION). */
+  navigationSinks?: boolean;
+  storageSources?: boolean;
   /** Value-flow scope for the taint pass (`--taint-scope`); default `auto` (deep). */
   taintScope?: 'auto' | 'app-only' | 'include-packages' | 'full';
   /**
@@ -82,16 +97,22 @@ export interface PerPackageOptions {
    * per-package with an app-only scope would just be the shared pass N times over,
    * with no recall to show for it.
    *
-   * `shared` (DEFAULT) reads its graph from ONE extra Jelly subprocess run at the
-   * union scope with `--dataflow-json` instead of a fixpoint solved in this process
+   * `per-package` is the DEFAULT: it is the web's arrangement (one job is one
+   * package, the fork reads its own pass-1 artifact), so the two surfaces give the
+   * same taint results by construction. The 2026-12-02 CLI-vs-web audit measured
+   * the shared pass against it on 155 corpus cases and found two gaps in `shared`
+   * — a source anchor the union-scope artifact failed to resolve (follow-redirects
+   * CVE-2026-40895: `unknown` instead of `no-path`) and dependency-internal sinks
+   * missing from the union artifact (joi CVE-2026-48038: 1 sink instead of 4) —
+   * so `shared` is EXPERIMENTAL until those are closed.
+   *
+   * `shared` reads its graph from ONE extra Jelly subprocess run at the union
+   * scope with `--dataflow-json` instead of a fixpoint solved in this process
    * (this used to be a separate `shared-dataflow` strategy, now a deprecated alias
-   * of `shared`). Same scope, same entries, same
-   * findings (measured identical on three apps) — the fixpoint just no longer
-   * lives in the orchestrator's heap, which is where a large app hits V8's cap and
-   * aborts the whole run. The round trip is paid ONCE for the run and measured
-   * within noise of the solve it replaces. Falls back to solving in-process if the
-   * export fails, and is skipped entirely under an app-only scope (there the fast
-   * in-house engine serves the graph, and an artifact would swap it silently).
+   * of `shared`). The round trip is paid ONCE for the run; it measured faster and
+   * lower-peak than per-package on three apps. Falls back to solving in-process if
+   * the export fails, and is skipped entirely under an app-only scope (there the
+   * fast in-house engine serves the graph, and an artifact would swap it silently).
    */
   taintStrategy?: 'shared' | 'per-package';
   /** Max concurrent per-package Jelly processes. Default: `MARABOU_CONCURRENCY`, else auto (`resolveConcurrency`); 1 = sequential. */
@@ -164,6 +185,61 @@ async function exportSharedDataflow(
   }
   await cleanup();
   return undefined;
+}
+
+/**
+ * The report for a package whose forked worker died without a result — out of
+ * memory in the worker, in Jelly or in the approx interpreter, or any other
+ * crash. Every applicable advisory becomes `unknown` (cause `reduced-scope`:
+ * this package's call graph was never built, so nothing proves or rules out a
+ * path), the report is marked reduced, and the run goes on with the other
+ * packages. The server has always isolated a failed package this way; the CLI
+ * used to abort the whole run with exit 1 and no report at all.
+ */
+function workerFailureReport(
+  pkg: string,
+  projectPath: string,
+  specs: VulnerableFunctionSpec[],
+  installedVersions: string[],
+  err: Error,
+): ReachabilityReport {
+  const why = err.message.replace(/\s+/g, ' ').trim();
+  const findings = specs.map((spec) => ({
+    advisoryId: spec.advisoryId,
+    package: pkg,
+    verdict: 'unknown' as const,
+    reason:
+      `The analysis worker for "${pkg}" failed before producing a result: ${why} ` +
+      `No call graph was built for this package, so nothing proves or rules out a path — ` +
+      `reported unknown rather than dropped from the report.`,
+    targets: [],
+    aliases: spec.aliases ?? [],
+    versionRange: spec.versionRange,
+    installedVersions,
+    confirmed: false,
+    informational: false,
+    unknownReason: {
+      cause: 'reduced-scope' as const,
+      nextStep:
+        `Re-run this package alone (--package-specs ${pkg}) with --concurrency 1, a bounded fixpoint ` +
+        `(--max-indirections 3) or a higher MARABOU_MAX_OLD_SPACE_MB; the stderr of this run names the ` +
+        `process that ran out of memory.`,
+    },
+  }));
+  return {
+    project: projectPath,
+    generatedAt: new Date().toISOString(),
+    entryPoints: [],
+    scopeMode: 'include-packages',
+    analysisReduced: true,
+    includedPackages: [pkg],
+    jelly: { analysisErrors: 1, analysisWarnings: 0, reachablePackages: 0, reachableUnresolvedCalls: -1, truncated: true, approx: false, approxDropped: false },
+    specCount: specs.length,
+    applicableSpecCount: specs.length,
+    summary: { reachable: 0, 'used-in-app': 0, unknown: findings.length, 'not-reachable': 0 },
+    confirmedCount: 0,
+    findings,
+  };
 }
 
 /** Run each item through `fn` with at most `limit` in flight; preserves order. */
@@ -244,10 +320,24 @@ export async function runPerPackageReachability(
   ]);
 
   progress.phase(`Detecting ${platform} entry points (where execution starts)`);
-  const entryPoints = await detectEntryPoints(projectPath, {
-    entryPoints: options.entryPoints,
-    platform,
-  });
+  let entryPoints: string[];
+  try {
+    entryPoints = await detectEntryPoints(projectPath, {
+      entryPoints: options.entryPoints,
+      platform,
+    });
+    // Before the closure is resolved: it gates the fast path and is handed to
+    // every fork as `precomputed`, so the runtime scripts' entries must be in it.
+    entryPoints = await withRuntimeScriptEntries(projectPath, entryPoints, options.runtimeScripts);
+  } catch (err) {
+    // Same contract as `runReachability`: no detectable entry point is reported
+    // as `unknown` for every applicable advisory, not thrown; an explicit
+    // --entry that does not exist still fails.
+    if (!(err instanceof EntryPointError) || options.entryPoints?.length) throw err;
+    logger.warn(`${err.message} Reporting every applicable advisory as unknown (no entry point).`);
+    const applicable = selected.filter((s) => isApplicable(s, installedVersions.get(s.package) ?? []));
+    return noEntryPointsReport(projectPath, selected, applicable, installedVersions, err);
+  }
 
   // Resolve the app module closure + static load closure ONCE for the whole scan
   // (both scope-independent) and reuse across packages: the closure gates the
@@ -269,6 +359,8 @@ export async function runPerPackageReachability(
       projectPath,
       options.appPackages ?? [],
     );
+    // Worker scripts start on their own: every fork roots its call graph at them too.
+    entryPoints = await withWorkerEntries(entryPoints, analysisEntries);
     if (analysisEntries.length > 0) {
       // The walk also probes where the selected specs' member names are spelled
       // (the API-absence proof's evidence), once for every fork.
@@ -292,7 +384,7 @@ export async function runPerPackageReachability(
   // `per-package` is the WEB's arrangement: taint inside each fork, fed by that
   // fork's own pass 1. Measured on react_native_vuln against the solving variant
   // it replaces: 1:54.8 -> 1:32.9, fork peak 2.25 -> 1.18 GB, findings identical.
-  const perPackageTaint = Boolean(options.taint) && options.taintStrategy === 'per-package';
+  const perPackageTaint = Boolean(options.taint) && (options.taintStrategy ?? 'per-package') === 'per-package';
   const taintInFork = perPackageTaint;
   // The opposite placement, and the DEFAULT: still ONE shared pass here, but its
   // value flow comes from a single Jelly subprocess instead of a fixpoint in this
@@ -352,6 +444,7 @@ export async function runPerPackageReachability(
                   unresolved: closure.unresolved,
                   unresolvedPackages: closure.unresolvedPackages,
                   frameworkRuntime: [...closure.frameworkRuntime],
+                  frameworkRuntimeWhy: closure.frameworkRuntimeWhy,
                   ...(closure.apiUsage ? { apiUsage: closure.apiUsage } : {}),
                 },
               }
@@ -362,18 +455,50 @@ export async function runPerPackageReachability(
         }
       : undefined;
 
-  // Group applicable specs by package.
+  // Packages the build configs name by string: kept as callers even outside the
+  // load closure (the closure follows imports; a loader or plugin is loaded by name).
+  const configNamed = await configNamedPackages(projectPath, inventory);
+
+  // The specs each package runs, selected by the SAME rule the server's
+  // deep-analyze uses (`resolveSpecsForPackage`): every in-range advisory, and
+  // where an advisory has both a function-level and a package-level spec, the
+  // function-level one. The CLI used to run every in-range spec — harmless while
+  // no bundled advisory shipped two, a divergence the moment one does.
   const specsByPackage = new Map<string, VulnerableFunctionSpec[]>();
-  for (const spec of selected) {
-    if (!isApplicable(spec, installedVersions.get(spec.package) ?? [])) continue;
-    (specsByPackage.get(spec.package) ?? specsByPackage.set(spec.package, []).get(spec.package)!).push(
-      spec,
-    );
+  for (const pkg of new Set(selected.map((s) => s.package))) {
+    const { specs } = resolveSpecsForPackage(selected, pkg, installedVersions.get(pkg) ?? []);
+    if (specs.length > 0) specsByPackage.set(pkg, specs);
   }
   const packages = [...specsByPackage.keys()].sort();
 
+  /**
+   * The built-in sink checks (DOM-XSS, the RN sinks) are spec-less: they concern
+   * the app's own code, not a package. They ride on a package's taint pass, so a
+   * run in which NO package got one — nothing vulnerable installed, or every
+   * package dev-only / proven never loaded — used to skip them altogether. Then
+   * they run here, once, over the app files alone (the in-house engine: no Jelly).
+   */
+  const builtinChecksOnly = async (report: ReachabilityReport): Promise<void> => {
+    if (!options.taint || analysisEntries.length === 0) return;
+    progress.phase('No package needed an analysis pass — running the built-in sink checks over the app code');
+    appendBuiltinFindings(
+      report,
+      await runBuiltinChecks({
+        projectPath,
+        appFiles: analysisEntries,
+        platform,
+        ...(options.networkSources !== undefined ? { networkSources: options.networkSources } : {}),
+        ...(options.navigationSinks ? { navigationSinks: true } : {}),
+        ...(options.storageSources ? { storageSources: true } : {}),
+        ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
+      }),
+    );
+  };
+
   if (packages.length === 0) {
-    return mergeReachabilityReports([], { project: projectPath, entryPoints, includedPackages: [] });
+    const empty = mergeReachabilityReports([], { project: projectPath, entryPoints, includedPackages: [] });
+    await builtinChecksOnly(empty);
+    return empty;
   }
 
   const total = packages.length;
@@ -409,6 +534,8 @@ export async function runPerPackageReachability(
     msg: `Analyzing ${total} package(s), each in its own forked worker`,
     detail: { concurrency, packages },
   });
+  // How many packages actually got a forked analysis pass (the rest were decided statically).
+  let forkedPasses = 0;
   const reports = await runPool(packages, concurrency, async (pkg, i) => {
     const pkgSpecs = specsByPackage.get(pkg)!;
     const installed = installedVersions.get(pkg) ?? [];
@@ -425,8 +552,15 @@ export async function runPerPackageReachability(
     const decided = (msg: string): void =>
       scanLog.write({ level: 'step', actor: ACTOR.orchestrator, how: HOW.inProcess, msg: `${tag}: ${msg}` });
 
-    // Fast path 1 — dev-only dependency (graph scope, no OSV needed).
-    if (packageScopeByName(inventory, pkg) === 'dev') {
+    // Fast path 1 — dev-only dependency (graph scope, no OSV needed). NOT when the
+    // app's own load closure contains the package: a devDependency that a declared
+    // runtime script (`--runtime-scripts`) — or the app itself — imports DOES run
+    // at runtime, whatever the lockfile calls it. The closure is rooted at the
+    // app entries plus the runtime scripts' entries, so it is the authority here.
+    const loadedAtRuntime = closure?.loadedPackages.has(pkg) === true;
+    if (loadedAtRuntime && packageScopeByName(inventory, pkg) === 'dev')
+      decided('a devDependency, but the app runtime (its entries and declared runtime scripts) loads it — analysed, not short-circuited');
+    if (!loadedAtRuntime && packageScopeByName(inventory, pkg) === 'dev') {
       childProgress.phase('dev-only dependency — never shipped, so not-reachable (no analysis needed)');
       decided('dev-only dependency — never shipped, so not-reachable (no Jelly run)');
       return devOnlyReportFromSpecs(pkg, projectPath, pkgSpecs, installed);
@@ -439,10 +573,31 @@ export async function runPerPackageReachability(
     }
 
     // Full analysis — forked so its Jelly memory is reclaimed on exit.
+    const scope = analysisScope(inventory, reverseDeps, pkg, {
+      loadClosure: closure,
+      configNamed,
+      ...(options.maxScopePackages !== undefined ? { cap: options.maxScopePackages } : {}),
+    });
+    decided(
+      `scope ${scope.packages.length} package(s): prod path ${scope.prodPath.length}, callers ${scope.callers.length}` +
+        (scope.prunedByClosure.length ? `, ${scope.prunedByClosure.length} pruned (not loadable)` : '') +
+        (scope.keptByConfig.length ? `, ${scope.keptByConfig.length} kept (config-named)` : '') +
+        (scope.capped ? `, CAPPED at ${scope.cap}: ${scope.dropped.length} caller(s) dropped — reduced` : ''),
+    );
+    if (scope.capped) {
+      logger.warn(
+        `${tag}: analysis scope capped at ${scope.cap} packages (${scope.packages.length} analysed, ` +
+          `${scope.dropped.length} caller(s) left out: ${scope.dropped.slice(0, 5).join(', ')}${scope.dropped.length > 5 ? ', …' : ''}). ` +
+          'The run is reduced for this package: a "no path" reads unknown. Raise --max-scope-packages to widen it.',
+      );
+    }
     const params: PackageAnalysisParams = {
       projectPath,
       package: pkg,
-      includePackages: analysisScopePackages(inventory, reverseDeps, pkg),
+      includePackages: scope.packages,
+      ...(scope.capped && scope.cap !== undefined
+        ? { scopeCap: { cap: scope.cap, size: scope.packages.length, dropped: scope.dropped.length } }
+        : {}),
       appPackages: options.appPackages,
       specs: pkgSpecs,
       approx: options.approx,
@@ -466,6 +621,8 @@ export async function runPerPackageReachability(
       // mergeReachabilityReports discards per-package call graphs — don't build them.
       skipCallGraph: true,
       networkSources: options.networkSources,
+      ...(options.navigationSinks ? { navigationSinks: true } : {}),
+      ...(options.storageSources ? { storageSources: true } : {}),
       entryPoints: options.entryPoints,
       jellyBin: options.jellyBin,
       timeoutSec: options.timeoutSec,
@@ -476,7 +633,22 @@ export async function runPerPackageReachability(
       ...(workerLog ? { logFile: workerLog } : {}),
     };
     try {
+      forkedPasses++;
       return await fork(params, childProgress);
+    } catch (err) {
+      // A worker that could not even START (no loader, no binary) is a problem of
+      // the run, not of the package: every fork would fail the same way. Anything
+      // else — the worker, Jelly or the approx interpreter dying mid-analysis —
+      // is this package's result: unknown, named on stderr, and the other
+      // packages still get their findings.
+      const failure = err instanceof Error ? err : new Error(String(err));
+      if (failure.message.startsWith('Failed to start analysis worker')) throw failure;
+      logger.warn(
+        `${tag}: analysis worker failed — ${failure.message.split('\n')[0]} ` +
+          `Every advisory of "${pkg}" is reported unknown; the other packages continue.`,
+      );
+      decided(`worker failed (${failure.message.split('\n')[0]}) — every advisory reported unknown`);
+      return workerFailureReport(pkg, projectPath, pkgSpecs, installed, failure);
     } finally {
       // Fold the worker's records in even when it DIED without a report — that
       // is the run the log exists for.
@@ -492,6 +664,9 @@ export async function runPerPackageReachability(
     entryPoints,
     includedPackages: packages,
   });
+
+  // Every package was decided without a pass: the built-in checks still run.
+  if (taintInFork && forkedPasses === 0) await builtinChecksOnly(merged);
 
   // ONE shared taint pass over every package's deferred targets. The value-flow
   // graph is built once over the app closure plus the UNION of every package's
@@ -552,6 +727,8 @@ export async function runPerPackageReachability(
         appFiles: precomputed.analysisEntries,
         platform,
         networkSources: options.networkSources ?? false,
+        ...(options.navigationSinks ? { navigationSinks: true } : {}),
+        ...(options.storageSources ? { storageSources: true } : {}),
         // Unbounded by default — never drop a real flow (accuracy over speed).
         taintTimeoutSec: 0,
         contextLines: options.contextLines ?? 7,

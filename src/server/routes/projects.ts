@@ -5,6 +5,7 @@ import {
   DEFAULT_APPROX_MODULE_TIMEOUT_SEC,
   DEFAULT_APPROX_TIMEOUT_SEC,
   DEFAULT_MAX_INDIRECTIONS,
+  DEFAULT_MAX_SCOPE_PACKAGES,
 } from '../../reachability/index.js';
 import { sendError } from './util.js';
 
@@ -37,6 +38,18 @@ export function registerProjectsRoutes(app: FastifyInstance, ctx: ServerContext)
     }
   });
 
+  // GET /api/workspace/trend — the vulnerability history of ALL projects: every
+  // project's latest scan summed at each scan event, oldest first (the chart on
+  // the projects page). Reads every finding of every scan, so it is its own route
+  // rather than a field of /api/projects.
+  app.get('/api/workspace/trend', async (_req, reply) => {
+    try {
+      return await ctx.repo.workspaceTrend();
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
   app.get<{ Params: { id: string } }>('/api/projects/:id', async (req, reply) => {
     try {
       const project = await ctx.repo.getProject(req.params.id);
@@ -57,9 +70,15 @@ export function registerProjectsRoutes(app: FastifyInstance, ctx: ServerContext)
     Params: { id: string };
     Body: {
       appPackages?: unknown;
+      runtimeScripts?: unknown;
+      deployment?: unknown;
+      hostOs?: unknown;
+      scriptAnalysis?: unknown;
+      storageSources?: unknown;
       approxTimeoutSec?: unknown;
       approxModuleTimeoutSec?: unknown;
       maxIndirections?: unknown;
+      maxScopePackages?: unknown;
     };
   }>(
     '/api/projects/:id',
@@ -82,7 +101,7 @@ export function registerProjectsRoutes(app: FastifyInstance, ctx: ServerContext)
         // fixpoint bound silently never saved.) Naming the key turns a mystery into
         // "this server does not support that setting — update it".
         const body = (req.body ?? {}) as Record<string, unknown>;
-        const settable = ['appPackages', 'approxTimeoutSec', 'approxModuleTimeoutSec', 'maxIndirections'];
+        const settable = ['appPackages', 'approxTimeoutSec', 'approxModuleTimeoutSec', 'maxIndirections', 'maxScopePackages', 'runtimeScripts', 'deployment', 'hostOs', 'scriptAnalysis', 'storageSources'];
         const unknownKeys = Object.keys(body).filter((k) => !settable.includes(k));
         if (unknownKeys.length > 0) {
           return reply.code(400).send({
@@ -155,6 +174,58 @@ export function registerProjectsRoutes(app: FastifyInstance, ctx: ServerContext)
             });
           }
           await ctx.repo.setMaxIndirections(req.params.id, cleared ? null : (raw as number));
+        }
+
+        if ('maxScopePackages' in body) {
+          const raw = req.body!.maxScopePackages;
+          const cleared = raw === null;
+          // 0 is VALID and means no cap — `< 0` is the guard, never falsy.
+          if (
+            !cleared &&
+            (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0)
+          ) {
+            return reply.code(400).send({
+              error:
+                '"maxScopePackages" must be a non-negative integer (0 = no cap), or null to ' +
+                `restore the default (${DEFAULT_MAX_SCOPE_PACKAGES}).`,
+            });
+          }
+          await ctx.repo.setMaxScopePackages(req.params.id, cleared ? null : (raw as number));
+        }
+
+        if ('deployment' in body) {
+          const d = body.deployment;
+          if (d !== null && d !== 'self-hosted' && d !== 'managed') {
+            return reply.code(400).send({ error: '"deployment" must be "self-hosted", "managed", or null (= self-hosted, the default).' });
+          }
+          await ctx.repo.setDeployment(req.params.id, d as 'self-hosted' | 'managed' | null);
+        }
+        if ('scriptAnalysis' in body) {
+          const m = body.scriptAnalysis;
+          if (m !== null && m !== 'analyze') {
+            return reply.code(400).send({ error: '"scriptAnalysis" must be "analyze" or null (script contexts only, the default).' });
+          }
+          await ctx.repo.setScriptAnalysis(req.params.id, m as 'analyze' | null);
+        }
+        if ('storageSources' in body) {
+          if (typeof body.storageSources !== 'boolean') {
+            return reply.code(400).send({ error: '"storageSources" must be true (the default) or false.' });
+          }
+          await ctx.repo.setStorageSources(req.params.id, body.storageSources);
+        }
+        if ('hostOs' in body) {
+          const o = body.hostOs;
+          if (o !== null && o !== 'windows' && o !== 'linux' && o !== 'macos') {
+            return reply.code(400).send({ error: '"hostOs" must be "windows", "linux", "macos", or null (not declared).' });
+          }
+          await ctx.repo.setHostOs(req.params.id, o as 'windows' | 'linux' | 'macos' | null);
+        }
+        if ('runtimeScripts' in body) {
+          const rs = body.runtimeScripts;
+          if (!Array.isArray(rs) || rs.some((x) => typeof x !== 'string')) {
+            return reply.code(400).send({ error: '"runtimeScripts" must be an array of package.json script names.' });
+          }
+          await ctx.repo.setRuntimeScripts(req.params.id, [...new Set((rs as string[]).map((x) => x.trim()).filter(Boolean))]);
         }
 
         // Everything else has been applied, so a body that never mentioned

@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadSpecs, loadSpecsFromPath, SpecError } from '../../src/reachability/spec/loader.js';
-import { specsToJellyVulnFile } from '../../src/reachability/spec/to-jelly.js';
+import { specsToJellyVulnFile, crossPackageAffected } from '../../src/reachability/spec/to-jelly.js';
 
 const fixtureSpecs = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -153,3 +153,65 @@ describe('specIsInformational', () => {
     expect(specIsInformational(spec('import <p>', false))).toBe(false);
   });
 });
+
+describe('spec hygiene: a module subpath ending in .js is rejected (2026-12-07)', async () => {
+  const { apiPatternSchema, jsSubpathModules, vulnerableFunctionSpecSchema } = await import('../../src/reachability/spec/schema.js');
+
+  it('finds .js subpaths in every brace alternative, and leaves package names ending in .js alone', () => {
+    expect(jsSubpathModules('call <lodash/trim.js>')).toEqual(['lodash/trim.js']);
+    expect(jsSubpathModules('call <lodash/{trim,toNumber}.js>')).toEqual(['lodash/trim.js', 'lodash/toNumber.js']);
+    expect(jsSubpathModules('call <lodash/{trim.js,toNumber}>')).toEqual(['lodash/trim.js']);
+    expect(jsSubpathModules('call <@scope/pkg/lib/x.js>.f')).toEqual(['@scope/pkg/lib/x.js']);
+    expect(jsSubpathModules('call <chart.js>')).toEqual([]);
+    expect(jsSubpathModules('call <@scope/pkg.js>')).toEqual([]);
+    expect(jsSubpathModules('call <highlight.js/lib/core>.highlight')).toEqual([]);
+    expect(jsSubpathModules('call <lodash/trim>')).toEqual([]);
+    expect(jsSubpathModules('call <lodash/template.json>')).toEqual([]);
+  });
+
+  it('the schema rejects such a pattern with a message naming the fix, and accepts the extensionless form', () => {
+    const bad = apiPatternSchema.safeParse('call <lodash/trim.js>');
+    expect(bad.success).toBe(false);
+    expect(bad.error?.issues[0]?.message).toContain('write "lodash/trim" instead');
+    expect(apiPatternSchema.safeParse('call <lodash/trim>').success).toBe(true);
+    expect(apiPatternSchema.safeParse('call <chart.js>.Chart').success).toBe(true);
+    const spec = vulnerableFunctionSpecSchema.safeParse({
+      advisoryId: 'X', package: 'lodash', versionRange: '<5', apiPattern: ['call <lodash>.trim', 'call <lodash/trim.js>'],
+    });
+    expect(spec.success).toBe(false);
+  });
+
+  it('a spec file carrying one is refused by the loader, naming the file', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-jsext-'));
+    const file = path.join(dir, 'bad.yaml');
+    await fs.writeFile(file, '- advisoryId: X\n  package: lodash\n  versionRange: "<5"\n  apiPattern: ["call <lodash/trim.js>"]\n');
+    await expect(loadSpecs(file)).rejects.toThrow(/ends in "\.js", which never matches/);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('to-jelly: a pattern naming another package is matched only when asked (script passes)', async () => {
+  const { patternPackages } = await import('../../src/reachability/spec/to-jelly.js');
+  const traverse = { advisoryId: 'GHSA-67hx-6x53-jw92', aliases: [], package: '@babel/traverse', versionRange: '<7.23.2', apiPattern: ['call <@babel/core>.transformAsync', 'call <@babel/traverse>**.evaluate'] };
+
+  it('patternPackages lists the packages the patterns name', () => {
+    expect(patternPackages(traverse).sort()).toEqual(['@babel/core', '@babel/traverse']);
+    expect(patternPackages({ ...traverse, package: 'lodash', apiPattern: 'call <lodash/{trim,toNumber}>' })).toEqual(['lodash']);
+  });
+
+  it('every package a pattern names is declared affected, in the app runtime too — Jelly filters matches by it', () => {
+    const names = (spec: typeof traverse) => specsToJellyVulnFile([spec]).vulnFile[0]!.osv.affected.map((a) => a.package.name);
+    expect(names(traverse)).toEqual(['@babel/traverse', '@babel/core']);
+    expect(names({ ...traverse, package: 'react-router', apiPattern: 'call <react-router-dom>.redirect' })).toEqual(['react-router', 'react-router-dom']);
+    // A spec naming only its own package is unchanged.
+    expect(names({ ...traverse, package: 'lodash', apiPattern: 'call <lodash>.template' })).toEqual(['lodash']);
+  });
+
+  it('a spec with an exclusion pattern keeps its own package only — a wider filter could remove a match there', () => {
+    const excl = { ...traverse, package: 'protobufjs', apiPattern: ['call (<protobufjs>**.create \\ <other-pkg>**.Reader.create)'] };
+    expect(crossPackageAffected(excl)).toEqual([]);
+    expect(specsToJellyVulnFile([excl]).vulnFile[0]!.osv.affected.map((a) => a.package.name)).toEqual(['protobufjs']);
+    expect(crossPackageAffected(traverse)).toEqual(['@babel/core']);
+  });
+});
+

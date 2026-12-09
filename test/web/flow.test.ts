@@ -3,9 +3,14 @@ import {
   MARABOU,
   ON_PATH,
   JELLY,
+  applyHidden,
+  elementTitle,
   callEdgeLabel,
   callNodeName,
   callNodeSignature,
+  callNodeKind,
+  callNodeParts,
+  dependencyNodeParts,
   definitionNodeLabel,
   definitionNodeParts,
   definitionSpan,
@@ -22,6 +27,7 @@ import {
   selectVisible,
   techniquesInUse,
   transformEdgeLabel,
+  applyTraceSteps,
 } from '../../web/src/flow.js';
 import type {
   CallNodePayload,
@@ -413,6 +419,56 @@ describe('definition node spans — the viewer marks the datum, not the statemen
   });
 });
 
+describe('applyHidden — the reader prunes the drawing, never the data', () => {
+  const node = (id: string): FlowNode<unknown> => ({ id, layer: 'call', origin: 'jelly', provenance: [], roles: [], payload: {} });
+  const edge = (id: string, from: string, to: string): FlowEdge => ({ id, from, to, origin: 'jelly', provenance: [], layer: 'call' });
+  const nodes = [node('a'), node('b'), node('c')];
+  const edges = [edge('ab', 'a', 'b'), edge('bc', 'b', 'c'), edge('ac', 'a', 'c')];
+
+  it('a hidden node takes its edges; a hidden edge goes alone; an empty set is a no-op', () => {
+    expect(applyHidden(nodes, edges, new Set())).toEqual({ nodes, edges });
+    const r = applyHidden(nodes, edges, new Set(['b']));
+    expect(r.nodes.map((n) => n.id)).toEqual(['a', 'c']);
+    expect(r.edges.map((e) => e.id)).toEqual(['ac']);
+    expect(applyHidden(nodes, edges, new Set(['ac'])).edges.map((e) => e.id)).toEqual(['ab', 'bc']);
+  });
+
+  it('names a hidden element by what it is', () => {
+    const def: FlowNode<DefinitionNodePayload> = { id: 'd', layer: 'definition', origin: 'marabou', provenance: [], roles: [], payload: { kind: 'binding', name: 'y', version: 2, versions: 2, site: { file: 'a.ts', startLine: 4, startCol: 1, endLine: 4, endCol: 2 } } };
+    const byId = new Map<string, FlowNode<unknown>>([['d', def], ['a', node('a')]]);
+    expect(elementTitle(def, byId)).toBe('y#2');
+    const e: FlowEdge = { id: 'e', from: 'a', to: 'd', origin: 'marabou', provenance: [], layer: 'definition', transform: { op: 'plus', label: '· + "a"', opId: 'o' } };
+    expect(elementTitle(e, byId)).toBe('a → y#2 (· + "a")');
+  });
+});
+
+describe('call node kinds — the colour of a call-graph box', () => {
+  const call = (over: Partial<CallNodePayload>, roles: FlowNode<CallNodePayload>['roles'] = []): FlowNode<CallNodePayload> => ({
+    id: 'c',
+    layer: 'call',
+    origin: 'jelly',
+    provenance: [],
+    roles,
+    payload: { index: 0, key: 'k', inApp: true, identity: { package: '<app>', file: 'src/App.tsx', line: 12, functionKey: 'k' } as CallNodePayload['identity'], name: 'load', signature: 'load(cfg)', ...over },
+  });
+
+  it('target beats entry, both beat the app/dependency split, and the module top level is its own kind', () => {
+    expect(callNodeKind(call({}, [{ kind: 'target' }, { kind: 'entry' }]))).toBe('target');
+    expect(callNodeKind(call({}, [{ kind: 'entry' }]))).toBe('entry');
+    expect(callNodeKind(call({}))).toBe('app');
+    expect(callNodeKind(call({ inApp: false, identity: { package: 'axios', file: 'lib/core.js', line: 3, functionKey: 'x' } as CallNodePayload['identity'] }))).toBe('dependency');
+    expect(callNodeKind(call({ name: '<module>' }))).toBe('module');
+  });
+
+  it('splits the box into where, the signature and a detail', () => {
+    expect(callNodeParts(call({}))).toEqual({ where: 'App.tsx:12', title: 'load(cfg)', kind: 'app' });
+    const dep = call({ inApp: false, identity: { package: 'axios', file: 'lib/core.js', line: 3, functionKey: 'x' } as CallNodePayload['identity'], span: { startLine: 3, startCol: 1, endLine: 9, endCol: 2 } });
+    expect(callNodeParts(dep)).toEqual({ where: 'core.js:3', title: 'load(cfg)', detail: 'axios · L3:C1-L9:C2', kind: 'dependency' });
+    expect(dependencyNodeParts({ index: 0, file: 'src/a.ts', package: '<app>', version: '', inApp: true, moduleNode: 'm' })).toEqual({ where: 'app', title: 'src/a.ts', kind: 'app' });
+    expect(dependencyNodeParts({ index: 1, file: 'lib/x.js', package: 'axios', version: '1.2.3', inApp: false, moduleNode: 'm' })).toEqual({ where: 'axios@1.2.3', title: 'lib/x.js', kind: 'dependency' });
+  });
+});
+
 describe('definition node parts — where, the datum, a detail, drawn apart', () => {
   it('splits the box into its parts and keeps the kind for the colour', () => {
     expect(definitionNodeParts({ kind: 'call-result', version: 1, versions: 1, site: { file: 'src/CommentTreeForm.jsx', startLine: 16, startCol: 5, endLine: 16, endCol: 27, text: 'setRaw(e.target.value)' } })).toEqual({
@@ -556,5 +612,35 @@ describe('emptyLayerReason — definition layer', () => {
   it('distinguishes "no input reached a sink"', () => {
     const g = { ...base, definition: { kind: 'definition', nodes: [], edges: [], traces: [], budget: { nodeCap: 0, edgeCap: 0, hops: 0, truncated: false, omitted: { capped: 0, unlocated: 0, danglingEdges: 0, cappedEdges: 0 } }, omittedReason: 'no-taint-run' } } as unknown as EnrichedFlowGraph;
     expect(emptyLayerReason(g, 'definition')).toMatch(/No user input reached/);
+  });
+});
+
+describe('applyTraceSteps — the displayed trace numbers the edges', () => {
+  const edges = [
+    defEdge('x', 'y', { op: 'assign', label: '=', opId: 'o1', seq: 7 }), // a stale in-place number
+    defEdge('y', 'z', { op: 'plus', label: '· + "a"', opId: 'o2' }),
+    defEdge('q', 'z', { op: 'plus', label: 'y + ·', opId: 'o2' }),
+  ];
+  it('projects the trace steps onto copies and strips numbers the trace does not give', () => {
+    const out = applyTraceSteps(edges, { [edges[1]!.id]: 2, [edges[2]!.id]: 2 });
+    expect(out.map((e) => e.transform!.seq)).toEqual([undefined, 2, 2]);
+    expect(out[0]!.transform).not.toHaveProperty('seq');
+    // Copies: the shared edge objects are never mutated.
+    expect(edges[0]!.transform!.seq).toBe(7);
+    expect(edges[1]!.transform!.seq).toBeUndefined();
+    expect(out[1]).not.toBe(edges[1]);
+    expect(out[1]!.id).toBe(edges[1]!.id);
+  });
+  it('without steps (a graph persisted before) returns the edges as they are', () => {
+    expect(applyTraceSteps(edges)).toBe(edges);
+    expect(applyTraceSteps(edges)[0]!.transform!.seq).toBe(7);
+  });
+  it('feeds the layout and the label through the same field', () => {
+    const out = applyTraceSteps(edges, { [edges[0]!.id]: 1, [edges[1]!.id]: 2, [edges[2]!.id]: 2 });
+    expect(transformEdgeLabel(out[1]!)!.call).toBe('#2 · + "a"');
+    const nodes = ['x', 'y', 'z', 'q'].map((id) => defNode(id, { kind: 'binding', name: id }));
+    const pos = orderedLayout(nodes, out);
+    expect(pos.get('x')!.x).toBeLessThan(pos.get('y')!.x);
+    expect(pos.get('y')!.x).toBeLessThan(pos.get('z')!.x);
   });
 });

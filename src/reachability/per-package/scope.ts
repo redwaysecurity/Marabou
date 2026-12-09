@@ -1,3 +1,5 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { APP_PACKAGE_SENTINEL, type InventoryReport } from '../../core/index.js';
 import { callerPackages, type ReverseDepEdges } from '../dep-graph.js';
 import { isApplicable, type ReachabilityReport, type VulnerableFunctionSpec } from '../index.js';
@@ -72,12 +74,158 @@ export function analysisScopePackages(
   rev: ReverseDepEdges | undefined,
   pkg: string,
 ): string[] {
-  const scope = new Set(prodPathPackages(inventory, pkg));
+  return analysisScope(inventory, rev, pkg, {}).packages;
+}
+
+/** What `analysisScope` decided for one package, for the report and the log. */
+export interface ScopeDecision {
+  /** The packages Jelly descends into: prod path ∪ kept callers. */
+  packages: string[];
+  /** The package's own prod dependency path(s), never pruned or capped. */
+  prodPath: string[];
+  /** Callers the reverse-dependency closure found, before pruning and the cap. */
+  callers: string[];
+  /** Callers the app provably cannot load (bounded load closure omits them, no config names them). */
+  prunedByClosure: string[];
+  /** Callers outside the closure kept because a config file names them (build-time tooling: a loader, a Babel/PostCSS plugin). */
+  keptByConfig: string[];
+  /** The cap applied (undefined = none). */
+  cap?: number;
+  /** True when the cap dropped callers — the analysis is then REDUCED, never a proof of `not-reachable`. */
+  capped: boolean;
+  /** Callers the cap dropped, farthest from the app first. */
+  dropped: string[];
+}
+
+export interface ScopeOptions {
+  /** The app's static load closure, when bounded: a caller it omits cannot run, so it cannot be the caller that matters. */
+  loadClosure?: { bounded: boolean; loadedPackages: ReadonlySet<string> } | null;
+  /** Packages a config file names by string (`configNamedPackages`); kept as callers even outside the closure. */
+  configNamed?: ReadonlySet<string>;
+  /** Maximum number of packages in the scope (prod path always kept); undefined or 0 = no cap. */
+  cap?: number;
+}
+
+/**
+ * The analysis scope for a package, decided in three steps that the report can
+ * show:
+ *
+ *  1. prod path ∪ caller closure, as before (`callerPackages`; dev-only excluded);
+ *  2. PRUNE a caller the app provably cannot load: the load closure is bounded and
+ *     omits it, and no config file names it. A package nothing can load adds no
+ *     call-graph edge the entries can reach, so leaving it out loses nothing;
+ *     a config-named package (a webpack loader, a Babel or PostCSS plugin) is
+ *     build-time tooling the closure does not walk, and is kept to stay safe;
+ *  3. CAP the remainder: callers ranked by their distance from the app (shortest
+ *     `pathInTree`, then name) and cut at `cap` — the prod path is never cut. A
+ *     hoisted utility's caller closure is its whole dependent family (lodash on
+ *     the 2026-12-02 audit project: 29 chart packages, >8 GB in Jelly on either
+ *     surface); the cap is what keeps one such package from taking the run with
+ *     it. A capped scope is a REDUCED analysis: the caller that matters may be
+ *     among the dropped, so "no path" reads `unknown`, never `not-reachable`.
+ */
+export function analysisScope(
+  inventory: InventoryReport,
+  rev: ReverseDepEdges | undefined,
+  pkg: string,
+  opts: ScopeOptions,
+): ScopeDecision {
+  const prodPath = prodPathPackages(inventory, pkg);
+  const prodSet = new Set(prodPath);
+  let callers: string[] = [];
   if (rev) {
     const isDevOnly = (name: string): boolean => packageScopeByName(inventory, name) === 'dev';
-    for (const caller of callerPackages(rev, pkg, isDevOnly)) scope.add(caller);
+    callers = [...callerPackages(rev, pkg, isDevOnly)].filter((c) => !prodSet.has(c));
   }
-  return [...scope];
+  const prunedByClosure: string[] = [];
+  const keptByConfig: string[] = [];
+  let kept = callers;
+  if (opts.loadClosure?.bounded) {
+    const loaded = opts.loadClosure.loadedPackages;
+    kept = [];
+    for (const c of callers) {
+      if (loaded.has(c)) kept.push(c);
+      else if (opts.configNamed?.has(c)) {
+        kept.push(c);
+        keptByConfig.push(c);
+      } else prunedByClosure.push(c);
+    }
+  }
+  // Rank by distance from the app: the package the app imports directly is the
+  // likeliest real caller; a leaf of a dependent family the least.
+  const depth = new Map<string, number>();
+  for (const d of inventory.dependencies) {
+    const n = d.pathInTree.length;
+    const cur = depth.get(d.name);
+    if (cur === undefined || n < cur) depth.set(d.name, n);
+  }
+  kept.sort((a, b) => (depth.get(a) ?? Infinity) - (depth.get(b) ?? Infinity) || a.localeCompare(b));
+  let dropped: string[] = [];
+  const cap = opts.cap && opts.cap > 0 ? opts.cap : undefined;
+  if (cap !== undefined) {
+    const room = Math.max(0, cap - prodPath.length);
+    if (kept.length > room) {
+      dropped = kept.slice(room).reverse();
+      kept = kept.slice(0, room);
+    }
+  }
+  return {
+    packages: [...new Set([...prodPath, ...kept])],
+    prodPath,
+    callers,
+    prunedByClosure,
+    keptByConfig,
+    ...(cap !== undefined ? { cap } : {}),
+    capped: dropped.length > 0,
+    dropped,
+  };
+}
+
+const CONFIG_FILES = [
+  'next.config.js', 'next.config.mjs', 'next.config.cjs', 'next.config.ts',
+  'babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json',
+  '.babelrc', '.babelrc.js', '.babelrc.cjs', '.babelrc.json',
+  'postcss.config.js', 'postcss.config.cjs', 'postcss.config.mjs', 'postcss.config.json',
+  'webpack.config.js', 'webpack.config.cjs', 'webpack.config.mjs', 'webpack.config.ts',
+  'tailwind.config.js', 'tailwind.config.cjs', 'tailwind.config.mjs', 'tailwind.config.ts',
+];
+const PKG_NAME_RE = /['"`]((?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*)(?:\/[^'"`]*)?['"`]/g;
+
+/**
+ * Packages the project's build configs name by STRING — a webpack loader
+ * (`'html-loader'`), a Babel preset/plugin, a PostCSS/Tailwind plugin — which the
+ * load closure does not walk (it follows imports, and these are loaded by the
+ * toolchain by name). Scanned as text, never executed; only names present in the
+ * inventory count. Used to keep such a package as a caller even when the closure
+ * omits it.
+ */
+export async function configNamedPackages(
+  projectRoot: string,
+  inventory: InventoryReport,
+): Promise<Set<string>> {
+  const installed = new Set(inventory.dependencies.map((d) => d.name));
+  const out = new Set<string>();
+  const texts: string[] = [];
+  for (const f of CONFIG_FILES) {
+    try {
+      texts.push(await fs.readFile(path.join(projectRoot, f), 'utf8'));
+    } catch {
+      /* absent */
+    }
+  }
+  try {
+    const manifest = JSON.parse(await fs.readFile(path.join(projectRoot, 'package.json'), 'utf8'));
+    for (const key of ['babel', 'postcss', 'browserslist']) if (manifest[key]) texts.push(JSON.stringify(manifest[key]));
+  } catch {
+    /* no manifest */
+  }
+  for (const text of texts) {
+    for (const m of text.matchAll(PKG_NAME_RE)) {
+      const name = m[1]!;
+      if (installed.has(name)) out.add(name);
+    }
+  }
+  return out;
 }
 
 /**
@@ -179,13 +327,17 @@ export function staticLoadNotReachableReport(
   installedVersions: string[],
 ): ReachabilityReport {
   const advisories = specs.map((s) => ({ advisoryId: s.advisoryId, aliases: s.aliases ?? [] }));
-  return packageNotReachableReport(
+  const report = packageNotReachableReport(
     pkg,
     projectPath,
     advisories,
     installedVersions,
     notLoadedByClosureReason(pkg),
   );
+  // The same proof the engine names when IT decides the package (`provedBy`): the
+  // fast path is that proof taken early, so its findings say so too.
+  for (const f of report.findings) f.provedBy = 'static-load';
+  return report;
 }
 
 /**
@@ -214,8 +366,9 @@ export function choosableSpecsForPackage(
 }
 
 /**
- * Resolve the specs to actually run for a package. By default prefers curated
- * in-range function-level specs; `advisoryIds` runs exactly the selected specs.
+ * Resolve the specs to actually run for a package. By default runs every in-range
+ * advisory, preferring the function-level spec where an advisory has both;
+ * `advisoryIds` runs exactly the selected specs.
  * Returns no specs when the package has no associated spec — the caller must then
  * refuse to analyze it (deep analyze requires a spec).
  */
@@ -231,9 +384,22 @@ export function resolveSpecsForPackage(
     const want = new Set(advisoryIds);
     picked = choosable.filter((c) => want.has(c.spec.advisoryId));
   } else {
-    // Default auto-selection: prefer the function-level specs.
-    const fn = choosable.filter((c) => isFunctionLevel(c.spec));
-    if (fn.length > 0) picked = fn;
+    // Default auto-selection, PER ADVISORY: a function-level spec pinpoints the
+    // vulnerable API and wins over a package-level one for the SAME advisory, but
+    // it must never drop another advisory's only spec — one function-level `next`
+    // spec used to suppress 23 import-level `next` advisories (1 finding instead
+    // of 24), a silent false negative on the project page.
+    const byAdvisory = new Map<string, typeof choosable>();
+    for (const c of choosable) {
+      const group = byAdvisory.get(c.spec.advisoryId);
+      if (group) group.push(c);
+      else byAdvisory.set(c.spec.advisoryId, [c]);
+    }
+    picked = [];
+    for (const group of byAdvisory.values()) {
+      const fn = group.filter((c) => isFunctionLevel(c.spec));
+      picked.push(...(fn.length > 0 ? fn : group));
+    }
   }
   const specs = picked.map((c) => c.spec);
   return { specs, precision: specs.some(isFunctionLevel) ? 'function' : 'package' };

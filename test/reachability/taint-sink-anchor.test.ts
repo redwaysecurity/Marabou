@@ -188,6 +188,41 @@ describe('bridge endpoints across basename collisions', () => {
     expect(edgeTargets(g)).toEqual([`${OTHER}:46 -> ${OTHER}:190`]);
   });
 
+  it('does not stand a NAMED endpoint Jelly never modelled on the nearest expression', () => {
+    // `_.template(text)`: Jelly made a var for the callee `_.template` and one for
+    // the call, both at column 3, and none for the argument `text` at column 14.
+    // By name there is nothing; by column, the nearest var is the callee — which
+    // would bridge `_.template` into its own call result, an edge that stands for
+    // no value flow. An identifier's var starts where the identifier does, or is
+    // absent.
+    const g = flowGraphOf([
+      at(WANTED, 15, 3, 'MemberExpression'),
+      at(WANTED, 15, 3, 'CallExpression'),
+    ]);
+    applyBridgeRequests(g, [
+      {
+        from: [{ file: WANTED, line: 15, col: 14, name: 'text', nodeType: 'Identifier' }],
+        to: { file: WANTED, line: 15, col: 3, nodeType: 'CallExpression' },
+        kind: 'library-transform',
+      },
+    ]);
+    expect(edgeTargets(g)).toEqual([]);
+  });
+
+  it('still resolves a NAMED endpoint by its exact column when the name index misses it', () => {
+    // A var that STARTS at the identifier (`text.trim()` as one expression) is
+    // the identifier's value widened, an acceptable over-approximation.
+    const g = flowGraphOf([at(WANTED, 15, 14, 'CallExpression'), at(WANTED, 15, 3, 'CallExpression')]);
+    applyBridgeRequests(g, [
+      {
+        from: [{ file: WANTED, line: 15, col: 14, name: 'text', nodeType: 'Identifier' }],
+        to: { file: WANTED, line: 15, col: 3, nodeType: 'CallExpression' },
+        kind: 'library-transform',
+      },
+    ]);
+    expect(edgeTargets(g)).toEqual([`${WANTED}:15 -> ${WANTED}:15`]);
+  });
+
   it('does not treat a path that merely ENDS with another as the same file', () => {
     // `.../pageA/index.js` vs `.../xpageA/index.js`: a bare
     // endsWith would call these one file. The separator anchor is what stops it.

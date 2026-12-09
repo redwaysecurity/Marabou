@@ -1,3 +1,4 @@
+import { fromReportPath } from '../../util/report-paths.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
@@ -165,7 +166,7 @@ export async function attachEnclosingCalls(
   for (const s of sinks) {
     for (const n of s.path) {
       if (!n.file || n.file === '(unknown)' || n.line < 0) continue;
-      const abs = path.isAbsolute(n.file) ? n.file : path.resolve(projectPath, n.file);
+      const abs = fromReportPath(n.file, projectPath);
       let list = nodesByFile.get(abs);
       if (!list) nodesByFile.set(abs, (list = []));
       list.push(n);
