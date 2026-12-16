@@ -77,6 +77,23 @@ export function toReportPath(file: string, projectPath: string): string {
   return posix(path.relative(project, abs));
 }
 
+/**
+ * An absolute path inside running text: a `/` that starts a token (not the
+ * middle of a relative path, a URL or a scoped package name), at least one
+ * directory, and no whitespace, quote, bracket or `:` — so the `:line:col` a
+ * tool appends stays outside the match.
+ */
+const ABSOLUTE_IN_TEXT = /(?<![\w:/.@~-])\/(?:[^\s/'"`()<>,;:]+\/)+[^\s/'"`()<>,;:]*/g;
+
+/**
+ * Text that quotes another tool's output (Jelly's log tail in a worker-failure
+ * reason), with every absolute path in it written as a report writes paths.
+ * A report carries no absolute path, and prose is no exception.
+ */
+export function reportPathsInText(text: string, projectPath: string): string {
+  return text.replace(ABSOLUTE_IN_TEXT, (file) => toReportPath(file, projectPath) || '.');
+}
+
 /** The absolute path a report path names. Accepts absolute input unchanged (older reports). */
 export function fromReportPath(file: string, projectPath: string): string {
   if (file.startsWith(WORKSPACE_PREFIX)) return path.resolve(roots(projectPath).root, file.slice(WORKSPACE_PREFIX.length));

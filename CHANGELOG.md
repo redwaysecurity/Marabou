@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.2.1 — 2026-12-16
+
+A patch release: fixes only. No flag, report field, route, exit code or default changed, and no
+migration is needed.
+
+### Result changes
+
+- **A static proof no longer reads a probe index for names it never looked for.** The API-absence
+  and binding-absence proofs (`provedBy: 'api-absence'` / `'binding-absence'`) decide from an index
+  of where the specs' member names and modules are used. The index had no entry for a name its
+  probe never searched, which read the same as "searched and spelled nowhere". An advisory proved
+  from an index built for another set of specs could therefore come out `not-reachable` although
+  the code calls the API. Both proofs are now *not applicable* in that case and the result is
+  `unknown`. What can move:
+  - **App verdicts: none in this release.** On the CLI and in every package analysis the index is
+    built from the specs it proves. The fix closes the gap before anything shares an index between
+    analyses.
+  - **Script contexts on the web: from absent to `unknown`.** A finding whose script contexts were
+    dropped as "every script proves the API absent" can now carry them, with the script's verdict
+    `unknown`. This happened only when the spec library changed while a scan's packages were still
+    being analysed (a pattern edited, a spec added and another removed, a project override, a
+    specs sync). The app verdict, the confirmed cut and exit codes 3 and 5 are not affected: a
+    script context never says `reachable` in this phase.
+
+### Fixes
+
+- **Web: the script analysis cached for a scan is keyed by the content of the spec set**, not by
+  how many specs there are. A spec edited, or one added and another removed, during a scan handed
+  the remaining packages an analysis probed for the earlier set — the case above.
+- **A worker-failure reason carries no absolute path.** When a package's analysis worker dies, its
+  advisories are reported `unknown` with a reason quoting Jelly's output, whose warnings name files
+  by absolute path. Those paths are now written as everywhere else in a report: project-relative,
+  `workspace:` for the rest of the workspace.
+- `package.json` declares `engines.node >=22`. It said `>=18`, although Node 22 has been required
+  since 1.1.0 (the vendored Jelly exits on an older Node), so `npm install` gave no warning on a
+  Node that could not run an analysis.
+
 ## 1.2.0 — 2026-12-16
 
 ### Breaking changes

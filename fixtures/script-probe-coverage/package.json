@@ -1,0 +1,7 @@
+{
+  "name": "script-probe-coverage",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "seed": "node scripts/seed.js" },
+  "dependencies": { "lodash": "4.17.20" }
+}

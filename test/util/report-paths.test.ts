@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { fromReportPath, isWorkspacePath, toReportPath, workspaceRootOf } from '../../src/util/report-paths.js';
+import { fromReportPath, isWorkspacePath, reportPathsInText, toReportPath, workspaceRootOf } from '../../src/util/report-paths.js';
 import { resolveWithin } from '../../src/server/source-access.js';
 import { mergeReachabilityReports } from '../../src/reachability/per-package/merge.js';
 
@@ -43,5 +43,22 @@ describe('report paths: never absolute', () => {
   it('a merged report writes its entry points relative', () => {
     const merged = mergeReachabilityReports([], { project: member, entryPoints: [path.join(member, 'src/main.js')], includedPackages: [] });
     expect(merged.entryPoints).toEqual(['src/main.js']);
+  });
+});
+
+describe('report paths inside quoted text (a worker-failure reason)', () => {
+  it('rewrites every absolute path, keeping the :line:col a tool appends', () => {
+    const text = `Warning: Call to 'Int16Array' at ${path.join(wsRoot, 'packages/render-lib/index.js')}:602:32 and ${path.join(member, 'src/main.js')}:3:1.`;
+    expect(reportPathsInText(text, member)).toBe("Warning: Call to 'Int16Array' at workspace:packages/render-lib/index.js:602:32 and src/main.js:3:1.");
+  });
+
+  it('leaves URLs, relative paths, scoped package names and plain prose alone', () => {
+    const text = 'see https://example.org/a/b, src/a/b.js, @cs-au-dk/jelly/lib/main.js, 3/4 done, and/or';
+    expect(reportPathsInText(text, plain)).toBe(text);
+  });
+
+  it('a path outside the project is relative, and the project itself is "."', () => {
+    const out = reportPathsInText(`in ${plain} (${path.join(fixtures, 'web-framework-gate/index.tsx')})`, plain);
+    expect(out).toBe('in . (../web-framework-gate/index.tsx)');
   });
 });

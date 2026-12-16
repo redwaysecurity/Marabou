@@ -6,6 +6,7 @@ import { MarabouError } from '../../core/index.js';
 import { runInventory } from '../../inventory/index.js';
 import { logger } from '../../util/logger.js';
 import { canonicalPath } from '../../util/paths.js';
+import { reportPathsInText } from '../../util/report-paths.js';
 import { concurrencySource, resolveConcurrency } from '../../util/concurrency.js';
 import { phaseTimer } from '../../util/phase-timer.js';
 import { loggedProgress, noopProgress, type ProgressReporter } from '../../util/progress.js';
@@ -209,7 +210,9 @@ function workerFailureReport(
   installedVersions: string[],
   err: Error,
 ): ReachabilityReport {
-  const why = err.message.replace(/\s+/g, ' ').trim();
+  // The message quotes Jelly's output, whose warnings name files by absolute
+  // path; the reason is part of the report, which carries none.
+  const why = reportPathsInText(err.message, projectPath).replace(/\s+/g, ' ').trim();
   const findings = specs.map((spec) => ({
     advisoryId: spec.advisoryId,
     package: pkg,

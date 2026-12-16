@@ -63,7 +63,7 @@ program
     'Reachability-based SCA for React Native (Hermes) apps. ' +
       'Stage 1: inventory (lockfile + OSV). Stage 2: reachability (call graph via Jelly).',
   )
-  .version('1.2.0')
+  .version('1.2.1')
   .option('-v, --verbose', 'verbose logging to stderr', false)
   .option('--no-progress', 'disable the progress indicator')
   .showHelpAfterError('(run `marabou --help` to see the usage options)')

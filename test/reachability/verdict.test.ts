@@ -267,7 +267,7 @@ describe('verdictForSpec — unknownReason (structured cause)', () => {
       staticLoadProof: {
         bounded: true,
         loadedPackages: new Set(['lodash']),
-        apiUsage: { filesScanned: 300, names, dynamicDispatch: dyn, importers: { lodash: 2 } },
+        apiUsage: { filesScanned: 300, names, dynamicDispatch: dyn, importers: { lodash: 2 }, probed: { names: ['template'], packages: ['lodash'] } },
       },
     });
 
@@ -313,7 +313,7 @@ describe('verdictForSpec — unknownReason (structured cause)', () => {
           staticLoadProof: {
             bounded: true,
             loadedPackages: new Set(['lodash']),
-            apiUsage: { filesScanned: 120, names: {}, namesInImporters: {}, dynamicDispatch: {}, importers: { lodash: 2 }, bindings: bindings(call) },
+            apiUsage: { filesScanned: 120, names: {}, namesInImporters: {}, dynamicDispatch: {}, importers: { lodash: 2 }, bindings: bindings(call), probed: { names: [], packages: ['lodash'] } },
           },
         });
       const proven = verdictForSpec('m0', spec({ apiPattern: 'call <lodash>' }), mk(false));

@@ -51,7 +51,7 @@ the whole gate. CLI exit codes: 1 error, 3 confirmed finding, 4 spec gap (`--fai
 `package.json`, `web/package.json` (and both lockfiles), `.version(...)` in `src/cli.ts` — plus a
 `CHANGELOG.md` entry whose breaking changes each carry a *Migration:* line.
 
-**Node 22+ is required in practice** although the root `package.json` says `>=18` (and still describes itself as "Stage 1" only): the vendored
+**Node 22+ is required** (`engines.node` in the root `package.json`, whose description still says "Stage 1" only): the vendored
 Jelly declares `engines.node >=22` and hard-exits on older Node, which shows up as a healthy server
 on which every analysis fails with exit 255. `scripts/marabou.sh` refuses to start on an older major.
 
@@ -342,7 +342,10 @@ nothing ever synthesizes a missing end.** The rest is in `src/util/CLAUDE.md`.
   the scan covers every closure file outside the package (2026-12-04: 78 corpus findings were held
   `unknown` by react-dom's element-tag strings, 65 of them module-path members). The probe
   rides on the closure's own Babel parse (`extractImports(code, probeNames)`), is built from the run's
-  specs (`apiProbeFor`) and travels to forks inside `precomputed.loadClosure.apiUsage`. Blockers (named
+  specs (`apiProbeFor`) and travels to forks inside `precomputed.loadClosure.apiUsage`. **The index answers only
+  for what its probe looked for** (`apiUsage.probed`: names and packages): a name never searched has no entry,
+  like a name searched and absent, so `proveApiAbsent` is not applicable for a spec whose names or packages
+  the probe did not cover (`notProbed`) — any closure shared or cached across spec sets relies on this. Blockers (named
   in the `loaded-no-match` reason): the name spelled in the app, in an importer of the package, or (call-
   result members) anywhere outside the package; in a file that IMPORTS
   the package (scoped to importers on purpose — all of `node_modules` would block every proof):

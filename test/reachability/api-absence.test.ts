@@ -7,8 +7,11 @@ function spec(apiPattern: string | string[], pkg = 'joi'): VulnerableFunctionSpe
   return { advisoryId: 'ADV', aliases: [], package: pkg, versionRange: '<1', apiPattern };
 }
 
+/** What the hand-built indexes below say their probe looked for: every name and package these tests prove. */
+const PROBED = { names: ['createConnection', 'email', 'message', 'rename', 'template'], packages: ['joi', 'lodash', 'node-forge', 'x'] };
+
 function usage(over: Partial<ApiUsageIndex> = {}): ApiUsageIndex {
-  return { filesScanned: 42, names: {}, namesInImporters: {}, dynamicDispatch: {}, importers: { joi: 1 }, ...over };
+  return { filesScanned: 42, names: {}, namesInImporters: {}, dynamicDispatch: {}, importers: { joi: 1 }, probed: PROBED, ...over };
 }
 
 describe('terminalMember — the name a pattern ends in', () => {
@@ -75,7 +78,7 @@ describe('proveApiAbsent — a method nothing names cannot be called', () => {
   });
 
   it('names the blocking construct when the probe recorded its kind', () => {
-    const usage = { filesScanned: 3, names: {}, dynamicDispatch: { joi: { count: 2, files: ['src/nav.js'], kinds: ['export-all', 'opaque-use'] } }, importers: { joi: 1 } };
+    const usage = { filesScanned: 3, names: {}, dynamicDispatch: { joi: { count: 2, files: ['src/nav.js'], kinds: ['export-all', 'opaque-use'] } }, importers: { joi: 1 }, probed: PROBED };
     const r = proveApiAbsent(spec('call <joi>.rename'), usage, true);
     expect(r.kind).toBe('blocked');
     expect((r as { blocker: string }).blocker).toBe('a file that imports "joi" re-exports it wholesale (export *) or passes its namespace around as a value (src/nav.js, +1 more)');

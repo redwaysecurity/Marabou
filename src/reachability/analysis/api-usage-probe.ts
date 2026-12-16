@@ -168,6 +168,15 @@ export interface ApiUsageIndex {
   dynamicDispatch: Record<string, NameOccurrences>;
   /** Per probed package: how many closure files import it. */
   importers: Record<string, number>;
+  /**
+   * What the probe LOOKED FOR: the member names and the packages it tracked
+   * (sorted). Everything above is silent about anything else — a name that was
+   * never searched has no entry in `names`, exactly like a name searched and
+   * not found — so a proof may only read this index for names and packages
+   * listed here. An index without it does not say what it looked for, and
+   * proves nothing.
+   */
+  probed?: { names: string[]; packages: string[] };
 }
 
 export const APP_FILES = '<app>';
@@ -343,6 +352,7 @@ export class ApiUsageCollector {
       bindings,
       dynamicDispatch: Object.fromEntries(this.dynamic),
       importers: Object.fromEntries(this.importers),
+      probed: { names: [...this.probe.names].sort(), packages: [...this.probe.packages].sort() },
     };
   }
 }

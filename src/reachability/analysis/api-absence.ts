@@ -192,6 +192,13 @@ export function proveApiAbsent(spec: VulnerableFunctionSpec, usage: ApiUsageInde
   if (!usage) return { kind: 'not-applicable', why: 'no API-usage probe was collected' };
   if (!bounded) return { kind: 'not-applicable', why: 'the load closure is unbounded' };
   if (bindings.length > 0 && !usage.bindings) return { kind: 'not-applicable', why: 'the API-usage probe carries no binding facts' };
+  // The index answers only for what its probe looked for. A name it never
+  // searched, or a package whose importers it never tracked, has no entry —
+  // which reads exactly like "searched and absent". That holds for a probe
+  // built from another spec set (a closure shared between analyses, a cached
+  // script analysis), so the proof refuses instead of proving from silence.
+  const uncovered = notProbed(usage, names, [spec.package, ...bindings.map((b) => b.pkg)]);
+  if (uncovered) return { kind: 'not-applicable', why: uncovered };
   // A name is checked everywhere when some pattern reaches it through a call
   // result or a wildcard; a name only ever reached off the module path is
   // checked in the app and in the files that import the package (an older
@@ -240,6 +247,19 @@ export function proveApiAbsent(spec: VulnerableFunctionSpec, usage: ApiUsageInde
     by: bindings.length > 0 ? 'binding-absence' : 'api-absence',
     bindings: bindings.map(describeBinding),
   };
+}
+
+/**
+ * Why `usage` cannot answer for these member names and packages, or `undefined`
+ * when its probe looked for all of them.
+ */
+export function notProbed(usage: ApiUsageIndex, names: Iterable<string>, packages: Iterable<string>): string | undefined {
+  if (!usage.probed) return 'the API-usage probe does not say which names and packages it looked for';
+  const probedNames = new Set(usage.probed.names);
+  const probedPackages = new Set(usage.probed.packages);
+  for (const name of names) if (!probedNames.has(name)) return `the API-usage probe did not look for \`${name}\``;
+  for (const pkg of packages) if (!probedPackages.has(pkg)) return `the API-usage probe did not track "${pkg}"`;
+  return undefined;
 }
 
 const cite = (occ: NameOccurrences) => (occ.files[0] ? ` (${occ.files[0]}${occ.count > 1 ? `, +${occ.count - 1} more` : ''})` : '');

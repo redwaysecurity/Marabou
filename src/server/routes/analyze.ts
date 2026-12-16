@@ -1,4 +1,5 @@
 import { appendBuiltinFindings, runBuiltinChecks, type BuiltinCheckResult } from '../../reachability/builtin-checks.js';
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { runInventory } from '../../inventory/index.js';
 import {
@@ -198,6 +199,19 @@ function getBuiltinChecks(
  * spec set (the probe). Best-effort: a failure attaches nothing.
  */
 const scriptAnalysisByScan = new Map<string, Promise<ScriptAnalysis | null>>();
+/**
+ * The cache key of a scan's script analysis. The spec set is in it by CONTENT:
+ * the analysis probes the scripts for these specs' names, and the library can
+ * change while a scan's packages are still being analysed (a pattern edited, a
+ * spec added and another removed, a project override, a specs sync) without
+ * changing how many specs there are — the count alone handed the second request
+ * an analysis probed for the first one's names.
+ */
+export function scriptAnalysisKey(scanKey: string, runtimeScripts: string[], specs: VulnerableFunctionSpec[]): string {
+  const h = createHash('sha256');
+  for (const one of specs.map((s) => JSON.stringify(s)).sort()) h.update(one).update('\0');
+  return `${scanKey}|${runtimeScripts.join(',')}|${h.digest('hex')}`;
+}
 function getScriptAnalysis(
   scanKey: string,
   projectPath: string,
@@ -205,7 +219,7 @@ function getScriptAnalysis(
   specs: VulnerableFunctionSpec[],
   installed: Set<string>,
 ): Promise<ScriptAnalysis | null> {
-  const key = `${scanKey}|${runtimeScripts.join(',')}|${specs.length}`;
+  const key = scriptAnalysisKey(scanKey, runtimeScripts, specs);
   let p = scriptAnalysisByScan.get(key);
   if (!p) {
     p = analyzeScriptContexts(projectPath, specs, { runtimeScripts, installed }).catch(() => null);

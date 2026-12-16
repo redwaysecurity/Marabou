@@ -6,8 +6,8 @@ external static analyzer that Marabou invokes as a subprocess.
 
 ## Prerequisites
 
-- **Node.js ≥ 18** for Stage 1. **Stage 2 needs Node ≥ 22** — Jelly and its
-  `--approx` interpretation (on by default) require it.
+- **Node.js ≥ 22** (`engines.node` in `package.json`). Stage 2 cannot run on less — Jelly and
+  its `--approx` interpretation (on by default) require it — and nothing is tested on an older Node.
 - npm (any recent version).
 - Network access to `https://api.osv.dev` for the OSV cross-reference step.
   Use `--no-osv` to run fully offline (dependency listing only).

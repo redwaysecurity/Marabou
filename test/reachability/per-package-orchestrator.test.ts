@@ -98,6 +98,40 @@ describe('runPerPackageReachability (fake fork — no Jelly)', () => {
     }
   });
 
+  it('a dead worker\'s reason quotes Jelly\'s output with report paths, never absolute ones', async () => {
+    // What `jellyFailure` raises: Jelly's log tail, whose warnings name files by absolute path.
+    const outside = path.resolve(fixture, '../..', 'vendor/jelly/lib/main.js');
+    const fakeFork: ForkRunner = () =>
+      Promise.reject(
+        new MarabouError(
+          'Jelly did not produce a call graph — it was killed by the OS out-of-memory killer (exit code null, signal SIGKILL).\n\n' +
+            '--- Jelly output (tail) ---\n' +
+            `Warning: Call to 'Int16Array' at ${path.join(fixture, 'src/App.js')}:602:32\n` +
+            `Warning: Unsupported dynamic import in ${path.join(fixture, 'node_modules/lodash/lodash.js')}:12:4\n` +
+            `    at main (${outside}:88:9)\n` +
+            `Analysing ${fixture} — see https://github.com/cs-au-dk/jelly/issues and src/App.js\n` +
+            '---------------------------',
+        ),
+      );
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const report = await runPerPackageReachability({ projectPath: fixture, specsPath: specs, taint: false, forkRunner: fakeFork });
+      const reason = report.findings[0]!.reason;
+      expect(reason).toContain("Call to 'Int16Array' at src/App.js:602:32");
+      expect(reason).toContain('dynamic import in node_modules/lodash/lodash.js:12:4');
+      expect(reason).toContain('at main (../../vendor/jelly/lib/main.js:88:9)');
+      expect(reason).toContain('Analysing . — see https://github.com/cs-au-dk/jelly/issues and src/App.js');
+      for (const f of report.findings) {
+        expect(f.reason).not.toContain(fixture);
+        expect(f.reason).not.toContain(path.resolve(fixture, '../..'));
+        // No token starts at the filesystem root.
+        expect(f.reason).not.toMatch(/(?<![\w:/.@~-])\/(?:home|usr|tmp|var|Users|opt|root)\//);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('still fails the run when a worker cannot be STARTED at all', async () => {
     const fakeFork: ForkRunner = () =>
       Promise.reject(new MarabouError('Failed to start analysis worker: spawn ENOENT'));
