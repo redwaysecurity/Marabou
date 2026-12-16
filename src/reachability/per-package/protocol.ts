@@ -26,6 +26,10 @@ export interface PackageAnalysisParams {
    * script is an npm-script context, reported beside the verdict and never in it.
    */
   runtimeScripts?: string[];
+  /** Directories a backend serves beyond the build output (`--served-dir`, `projects.served_dirs`). */
+  servedDirs?: string[];
+  /** `false` turns the load-closure alignment of the call graph off (`--no-closure-alignment`). */
+  alignToLoadClosure?: boolean;
   /** Pre-filtered specs for this package (already version-gated at derivation). */
   specs: VulnerableFunctionSpec[];
   /** Enable Jelly approximate interpretation (deep analyze). */
@@ -125,12 +129,16 @@ export interface PackageAnalysisParams {
   precomputed?: {
     entryPoints: string[];
     analysisEntries: string[];
+    /** The closure's alignment data for the call graph (plain JSON; see `ReachabilityOptions.alignToLoadClosure`). */
+    alignment?: import('../analysis/load-closure.js').ClosureAlignment;
     loadClosure?: {
       bounded: boolean;
       loadedPackages: string[];
       /** Files whose dynamic require/import left the closure unbounded — the
        *  blocker a verdict names so an `unknown` can be acted on. */
       dynamicLoadBlockers?: string[];
+      bundleRuleOff?: string;
+      boundedNote?: string;
       unresolved?: string[];
       unresolvedPackages?: { pkg: string; count: number; expected?: string }[];
       /** Framework-runtime packages force-loaded into the closure (e.g. `next`) —

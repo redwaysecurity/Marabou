@@ -110,7 +110,8 @@ function closureBlocker(proof: VerdictContext['staticLoadProof']): string | unde
   if (blockers.length > 0) {
     const first = shorten(blockers[0]!);
     const more = blockers.length > 1 ? ` (and ${blockers.length - 1} more)` : '';
-    return `a dynamic require/import in ${first}${more}`;
+    const bundle = proof.bundleRuleOff ? `; the browser-bundle rule does not apply because ${proof.bundleRuleOff}` : '';
+    return `a dynamic require/import in ${first}${more}${bundle}`;
   }
   const pkgs = proof.unresolvedPackages ?? [];
   if (pkgs.length > 0) {
@@ -164,6 +165,10 @@ export interface VerdictContext {
     loadedPackages: Set<string>;
     /** Files whose dynamic `require`/`import` left the closure unbounded. */
     dynamicLoadBlockers?: string[];
+    /** Why the browser-bundle rule did not discount those loads (`LoadClosure.bundleRuleOff`). */
+    bundleRuleOff?: string;
+    /** What a bounded closure rests on beyond the imports it read (`LoadClosure.boundedNote`). */
+    boundedNote?: string;
     unresolved?: string[];
     /** Installed packages whose entry point resolved to nothing, grouped. */
     unresolvedPackages?: { pkg: string; count: number; expected?: string }[];
@@ -260,11 +265,12 @@ const REDUCED_NOTE =
  * nothing reachable can load it. Shared so the verdict engine and the server's
  * package-level shortcut (candidates.ts) stay in lockstep.
  */
-export function notLoadedByClosureReason(pkg: string): string {
+export function notLoadedByClosureReason(pkg: string, boundedNote?: string): string {
   return (
     `Package "${pkg}" is never loaded from the app's entry points: a full static import/require ` +
     `closure of the app confirms nothing reachable imports it (and the closure has no dynamic or ` +
-    `unresolved load that could) — not reachable.`
+    `unresolved load that could) — not reachable.` +
+    (boundedNote ? ` ${boundedNote}` : '')
   );
 }
 
@@ -367,7 +373,7 @@ export function verdictForSpec(
       ...base,
       verdict: 'not-reachable',
       targets,
-      reason: notLoadedByClosureReason(spec.package),
+      reason: notLoadedByClosureReason(spec.package, ctx.staticLoadProof?.boundedNote),
       provedBy: 'static-load',
     };
   }

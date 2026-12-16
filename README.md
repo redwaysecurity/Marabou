@@ -120,6 +120,8 @@ npx tsx src/cli.ts reachability /path/to/rn-app \
   --summary
 # options: --platform <rn|web>  --entry <file...>  --package-specs <name...>  --all
 #          --analyze-packages <pkg...>  --app-packages <name...>  --runtime-scripts <name...>
+#          --served-dir <path...> (directories a backend serves beyond the build output)
+#          --no-closure-alignment (call graph and taint without the load closure's files and resolutions)
 #          --deployment <self-hosted|managed>  --host-os <windows|linux|macos>
 #          --no-storage-sources (the stored tier, on by default)  --navigation-sinks (opt-in)
 #          --scripts <contexts|analyze>  --script-approx-timeout <s>  --fail-on-script-exposure
@@ -381,11 +383,13 @@ call is never presented as equivalent to a framework-asserted one.
 
 #### Frameworks modelled
 
-**19 frameworks / 90 contracts**: React Native, Expo, React DOM, Formik, Redux,
+**20 frameworks / 94 contracts**: React Native, Expo, React DOM, Formik, Redux,
 React Navigation, react-hook-form, TanStack Query, Apollo, tRPC, Radix UI,
 Firebase messaging, expo-notifications, react-native-camera,
-react-native-vision-camera, React (`createElement`, the JSX runtime, `lazy`) and
-Next.js (`next/dynamic`) — plus `entry-module` (a route/entry file's default
+react-native-vision-camera, React (`createElement`, the JSX runtime, `lazy`),
+Next.js (`next/dynamic`, Server Functions, the function `middleware.*` / `proxy.*` exports and the
+`instrumentation.*` hooks, which the Next server calls) and the browser's Web Workers (the start of a worker
+script, the delivery of its messages) — plus `entry-module` (a route/entry file's default
 export) and one model that is not about a framework at all (see *The app's own
 components* below).
 
@@ -518,7 +522,8 @@ framework at once.
 
 #### Trigger kinds
 
-The registry has six: a **JSX attribute** (`onPress`), a
+The registry has six for frameworks, and two for web workers (described under
+*Web workers* below): a **JSX attribute** (`onPress`), a
 **registration call** (`AppRegistry.registerComponent`), a **property of an
 options object** handed to a call (`useQuery({ queryFn })`), a call to one
 specific **imported function** (`next/dynamic`, `createElement`), the structural
@@ -626,7 +631,9 @@ Per advisory, Marabou emits one of these, on a confidence ladder:
 - **`reachable`** — a complete static call path from a configured entry point
   (auto-detected: RN `AppRegistry.register*` — `registerComponent`,
   `registerHeadlessTask`, … — or Expo `registerRootComponent`; web
-  `createRoot`/`hydrateRoot` + meta-framework routes; else a conventional root file
+  `createRoot`/`hydrateRoot`/`render`/`hydrate` + meta-framework routes — each found by its usual
+  spelling or through a binding of its module (`import { render } from 'react-dom'`, a renamed
+  default, a destructured `require`, Preact, `AppRegistry` under an alias); else a conventional root file
   such as `index.js` or `src/main.tsx`, and as a last resort
   the `package.json` `main` field or the `scripts.start` file — override any with
   `--entry`) to the vulnerable call site was traced. Proven; the report includes
@@ -742,6 +749,170 @@ verdict degrades to `unknown` — with no root there is no honest claim to make.
 > ⚠ `not-reachable` rests on Jelly's intentionally *unsound* call graph: it is a
 > best-effort noise reducer, not a soundness guarantee. The residual risk is
 > disclosed via the report's `reason` and the Jelly diagnostics counts.
+
+### The static load closure: what it reads and what it assumes
+
+The load-closure proof is only as good as the closure. This section says what the walk follows,
+when it calls itself *bounded*, and which `not-reachable` verdicts rest on an assumption about how
+the app runs. The reasoning behind the browser-bundle rules (with the bundler documentation it
+cites) is kept in a design note, `DESIGN-option-C.md`, outside the repository; what follows is its
+summary.
+
+**What every scan follows.** Static `import`/`require`/`export … from`, TypeScript
+`import x = require()`, literal `import()` and conditional requests (`require(a ? 'x' : 'y')`),
+AMD `require(['a','b'])` with literal names, `new X(new URL('<literal>', import.meta.url))` for any
+constructor (a relative literal *and* a package name, `'pkg/worker.js'`), literal
+`serviceWorker.register` / `addModule` / `importScripts` / `System.import` targets, and explicit
+bundler contexts (`require.context`, `import.meta.glob`, `import.meta.webpackContext` — narrowed by a
+literal RegExp filter when there is one).
+
+**Leaves — resolved, nothing to walk.** A Node builtin; a data or asset specifier (`.json`, `.css`,
+images; `.node` is *not* a leaf); a package whose entry *is* a data file (JSON-only packages such
+as `spdx-license-ids`); a specifier with only a `.d.ts` behind it (types-only packages such as
+`csstype`) — decided only when no JavaScript resolved, so a package with a types-only `types` entry
+*beside* a JS `main` is followed through its JS; a package absent from an installed `node_modules`.
+
+**Resolution details that used to lose edges.**
+- `exports` subpath patterns (`"./*.js"`) and every *condition* of an `exports` entry are followed.
+- A package-private `#name` (the manifest's `imports` map) follows **every condition**, not only the
+  one Node picks: a browser build takes the `browser` branch.
+- A workspace member with no build output is resolved from its **source**: a deep import of
+  `@ws/lib/dist/esm/x` falls back to `src/x` when `dist/` was never built.
+- **The app's own aliases**: tsconfig `baseUrl`/`paths`, `babel-plugin-module-resolver`, static
+  webpack and Vite `resolve.alias` / `resolve.modules`, and a readable
+  `NormalModuleReplacementPlugin` (a string, or a function that only rewrites the request with a
+  literal `replace`). A config that cannot be read whole — a computed alias, a resolver plugin
+  (`resolve.plugins` in the literal, pushed or assigned onto it; a `resolveId` /
+  `resolveDynamicImport` hook; `customResolver`), all read from the AST — is *incomplete*; nothing
+  is concluded from a request it might have placed.
+
+**The build's entries.** A build can produce several bundles and only one need mount the app. The
+bundler config is read (as text, never executed) for its entries: webpack `entry` (a string, an
+array, an object, descriptor objects with `import`), Vite `build.rollupOptions.input`,
+`build.lib.entry` and the scripts of its HTML inputs (`index.html` by default: every `src`, quoted
+or not, and the imports of an inline module script), Rollup `input`,
+esbuild `entryPoints` and the files an `esbuild …` script names (not with `--platform=node`).
+**A build driven through the bundler's API** — a Node file an npm script runs that loads `webpack`,
+`vite`, `rollup`, `esbuild` (`node scripts/build.js`, the ejected CRA layout) — is read like a
+config, and what it requires is followed; when such a file, or the file of a `build` script, loads
+a module by a computed name, neither the aliases nor the entries are known.
+**Every build config the scripts use is considered** — each `--config` a script names plus the
+conventional file names; a config only a dev script names is dropped when another script names one.
+Web entry detection adds the declared entries to the mount files it finds. With an explicit
+`--entry` that leaves a declared entry out, the scan warns, names it, and still follows its imports:
+what a shipped bundle loads is *loaded*, never `not-reachable` (its code is not analysed for
+reachability).
+
+**Bounded or not.** The closure is *unbounded* — and proves nothing — when it holds an unresolved
+import or a load it cannot read: `require(x)`, `import(x)`, a spread, an unreadable context, a
+worker started from an unknown URL (the package is walked whole instead). Three rules narrow that,
+and all three apply only where nothing but a browser can run the code.
+
+**The browser-only test** (per run; all must hold):
+1. the platform is `web`, and no `--runtime-scripts` are declared;
+2. no dependency that runs code in Node (`express`, `koa`, `fastify`, `next`, `@remix-run/*`,
+   `@sveltejs/kit`, `nuxt`, `electron`, `ws`, …), and the project is not a Next / Remix / SvelteKit /
+   Nuxt app;
+3. no npm script that runs code in Node. Each script is split into commands and each command is
+   judged by its **head**, never by a word somewhere in it: a file run in Node (`node serve.js`,
+   `tsx src/server.ts`), or anything that is not clearly a browser build — a process manager, a
+   watcher, `concurrently`, a shell script, a command this reader does not know — fails the test.
+   Only scripts whose *name* says tooling (lifecycle hooks, `build`, `test`, `lint`, …) are not
+   judged;
+4. a bundler is declared or configured;
+5. an app file mounts into a DOM (`createRoot`, `hydrateRoot`, `ReactDOM.render`, …);
+6. no app file imports a Node-only module (`fs`, `http`, `node:*`, `react-dom/server.node`, …).
+
+Two things do **not** count as a Node import: an import the compiler erases (`import type`, or a
+name used only in type positions — unless `verbatimModuleSyntax`, `preserveValueImports`,
+`importsNotUsedAsValues: preserve|error` or Babel's `onlyRemoveTypeImports` keeps it), and the plain
+`react-dom/server` entry, which also renders strings in a browser. A hand-rolled SSR app (Express +
+`react-dom/server` with a client bundle) fails on condition 2, and on 3 or 6 when Express is absent.
+
+**Rule 1 — pattern imports.** `import(\`./locales/${x}.json\`)` can only name data: nothing to walk,
+on any platform. `import(\`./panels/${id}/module\`)` walks the directory its literal prefix names —
+the bundler's context module — instead of the whole package, **in a browser-only scan**. Where Node
+may run the file the variable can hold `../`, so the package walk stays.
+
+**Rule 2 — option C: dynamic requests in a bundle.** In a browser-only scan built by **webpack 5,
+Rollup, Vite ≤ 7 or esbuild** (wrappers such as `react-scripts` qualify through the installed
+webpack 5), a dynamic `require`/`import()` reaches only what the bundler built in: nothing for a
+request with no literal part, the directory a literal head names for a pattern
+(`'pkg/locale/' + x`). Guards — any one keeps today's rule (unbounded): the bundler config or its
+entries cannot be read whole (**a computed entry turns option C off**); the config sets an option
+that includes modules for an unreadable request (`exprContext*`, `unknownContext*`,
+`wrappedContext*`, `ContextReplacementPlugin`, `dynamicRequireTargets`, `ignoreDynamicRequires`,
+Module Federation); a global-`require` loader (`requirejs`, …) beside esbuild/Vite; a spread.
+**Parcel, Vite 8, webpack ≠ 5, Rspack and patterns with no complete package name
+(`\`@scope/${x}\``, `'plugin-' + x`) keep today's rule.** Packages the bundler config names by
+string are counted as loaded.
+
+**Rule 3 — served files: run-time loaders.** A loader that resolves its target when the page runs —
+AMD `require([x])` with a non-literal list, `new Worker(x)`, `serviceWorker.register(x)`,
+`importScripts(x)`, SystemJS, a blob-URL worker wrapper — fetches a URL. In a browser-only scan that
+URL is a chunk the bundler emitted (already in the closure), a file the build **copies** into its
+output, or an external URL. So it adds nothing, provided the copy rules were read:
+`CopyWebpackPlugin` patterns, Vite `publicDir` (default `public/`) and static-copy targets, Rollup /
+esbuild copy plugins, the `public/` of a CRA / Vue CLI app, any `node_modules/…` path an npm script
+spells, plus the directories declared with `--served-dir` (see the limits below). **A copied package counts as
+loaded** and its copied files are followed — on every web scan. **A copy config that cannot be read
+keeps the closure unbounded**, with the reason in the `unknown` verdict. **An external URL** handed
+to a loader is recorded and reported, and bounds nothing.
+
+**The call graph and the taint pass work from the closure's files.** The closure reaches files that
+Jelly, which resolves like Node and follows only literal `import`/`require`, does not: a file
+behind one of the app's aliases, the `browser` branch of an `exports` / `#imports` map, the source of
+an unbuilt workspace member (`@ws/lib/dist/esm/x` → `src/x`), the files a pattern `import()` can
+name, a worker script named by URL, a copied or served file. Each run hands them over:
+- **the files** — what a directory walk reached (a pattern `import()`, a bundler context) is
+  analysed; scripts the page starts on their own (worker URLs, copied files, served files) are
+  analysed **and are roots** of the call graph;
+- **the resolutions** — a map of every request the closure resolved in a way Node would not, and of
+  every pattern `import()` / `require()` site with the files it can name, passed to the Jelly fork
+  (`--resolution-map`) and to the taint pass's own solve. Jelly **adds** these targets to its own
+  resolution, so both builds of a dual package are analysed when the package is in scope.
+
+So a real flow through an unbuilt workspace, an aliased module or a `browser` build can be traced
+and confirmed; the "build the workspace" hint stays in the log as information. It only adds files,
+edges and roots — `not-reachable` still never comes from the call graph. Two bounds, both on what
+the call graph is told and neither on the closure itself: where Node may run a pattern
+`import()`, the files outside its prefix directory are those ending in the pattern's fixed file
+name (`…/index.js`), and a pattern with no fixed name gets none; more than 200 copied or served
+files inside `node_modules` are not handed over (logged). `--no-closure-alignment` turns the
+whole thing off.
+
+A build that only the `react-server` export condition selects (`react`, `react-dom`,
+`react-router` each publish one) is handed over only where the project can select that condition:
+it depends on a framework or package that builds server components (Next.js, Waku, Gatsby,
+`react-server-dom-*`, an RSC bundler plugin, …), an npm script or a bundler config names the
+condition, or the bundler config could not be read whole. Elsewhere it stays in the closure — a
+package only that build imports still counts as loaded — and is left out of the call graph, where
+it only doubled the work on its package.
+
+**Web workers.** `new Worker(new URL('./w.js', import.meta.url))` gets a call edge from the
+function holding it to the worker script's top level, and `self.onmessage = fn` in a started
+script gets one to `fn` — the two steps the browser performs. A blob-URL **wrapper class**
+(`new CorsWorker(new URL('./w.js', import.meta.url))`, including one that `extends Worker` and
+calls `super(blobUrl)`) gets the same start edge when every use of the class passes such a literal
+URL — the check the closure already makes; a wrapper that fails it gets none. The message itself
+is a taint source of its own (`worker message event`): what the page passes to `postMessage` is
+not yet followed into `event.data`.
+
+**Limits — read these before trusting a `not-reachable`.**
+- **A separate backend may serve directories beyond the build output.** Grafana's Go server serves
+  `public/` itself, including `public/vendor`. The scan cannot see that from the JavaScript project;
+  **declare such directories with `--served-dir <path>`** (project-relative, repeatable;
+  "Served directories" in the project's settings on the web, `projects.served_dirs`). Files there
+  are followed like copied files: a package they import counts as loaded, and so does a package
+  a script or page there names by a `node_modules/<pkg>/…` path (the named file is followed too).
+  Without the setting the directory is not read. A directory outside the project is refused on
+  the web.
+- **Code fetched from a CDN is outside the lockfile and is not analysed.** No verdict covers it.
+- **Copies made outside the project's config** (a Dockerfile, a CI step) are not read.
+- **An inlined copy** of a package inside another package's bundle is that other package's code.
+- **Every `not-reachable` that depends on these rules says so**: its reason states the browser-only
+  assumption, how many dynamic loads and run-time loaders were held to the bundle and the served
+  files, and any external URL. When a rule did *not* apply, the `unknown` reason says why.
 
 ### Data flow (taint): does user input *reach* the vulnerable argument?
 
@@ -1001,8 +1172,16 @@ executed — and answers:
 - **not-exposed**, with the evidence of absence — claimed only when the source
   scan was complete and the config key is a literal;
 - **unknown** — a config exported as a function, a value read from the
-  environment, a spread, an incomplete scan, several Next apps under one root, or
-  a condition the detector does not compute. Never a default.
+  environment, a spread, an incomplete scan, several Next apps under one root, a
+  file that does not parse, or a condition the detector does not compute. Never a
+  default. **A construct is read from the AST, and what the file does not decide is
+  unknown**: a middleware or an Edge route that imports anything other than Next,
+  React, a builtin or an asset may issue the redirect or set the cookie there
+  (`middleware-redirect`, `edge-cookies`); a route handler that returns what an
+  imported function returns may be forwarding a fetch (`route-forwards-fetch`);
+  server code that imports a third-party package, or a non-client module outside
+  `app/` that sends a body, may be the server-side fetch (`server-fetch-with-body`
+  — which therefore reads unknown for most apps: dependencies are not inspected).
 
 `all` is not-exposed as soon as one feature is; exposed when all are; otherwise
 unknown. The finding gains an `exposure` field (outcome, per-feature evidence,

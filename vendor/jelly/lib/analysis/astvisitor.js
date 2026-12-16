@@ -531,6 +531,9 @@ function visit(ast, op) {
                                 case "ExportDefaultSpecifier":
                                     const from = (0, types_1.isExportDefaultSpecifier)(spec) ? getExportVar("default") : node.source ? getExportVar(spec.local.name) : vp.identVar(spec.local, path);
                                     solver.addSubsetConstraint(from, vp.objPropVar(op.exportsObjectToken, (0, asthelpers_1.getExportName)(spec.exported)));
+                                    if (node.source)
+                                        for (const m2 of op.mappedModules({ spec: node.source.value }))
+                                            solver.addSubsetConstraint(vp.objPropVar(a.canonicalizeToken(new tokens_1.NativeObjectToken("exports", m2)), (0, types_1.isExportDefaultSpecifier)(spec) ? "default" : spec.local.name), vp.objPropVar(op.exportsObjectToken, (0, asthelpers_1.getExportName)(spec.exported)));
                                     break;
                                 case "ExportNamespaceSpecifier":
                                     f.warnUnsupported(spec);
@@ -540,9 +543,9 @@ function visit(ast, op) {
                     break;
                 case "ExportAllDeclaration":
                     const m = op.loadModule("module", path.node.source.value, vp.nodeVar(path.node), path);
-                    if (m instanceof infos_1.ModuleInfo) {
-                        const t = a.canonicalizeToken(new tokens_1.NativeObjectToken("exports", m));
-                        solver.addForAllObjectPropertiesConstraint(t, listeners_1.TokenListener.EXPORT_BASE, path.node, (prop) => solver.addSubsetConstraint(solver.varProducer.objPropVar(t, prop), solver.varProducer.objPropVar(op.exportsObjectToken, prop)));
+                    for (const mm of [...(m instanceof infos_1.ModuleInfo ? [m] : []), ...op.mappedModules({ spec: path.node.source.value }).filter(x => x !== m)]) {
+                        const t = a.canonicalizeToken(new tokens_1.NativeObjectToken("exports", mm));
+                        solver.addForAllObjectPropertiesConstraint(t, listeners_1.TokenListener.EXPORT_BASE, mm === m ? path.node : path.node.source, (prop) => solver.addSubsetConstraint(solver.varProducer.objPropVar(t, prop), solver.varProducer.objPropVar(op.exportsObjectToken, prop)));
                     }
                     break;
             }

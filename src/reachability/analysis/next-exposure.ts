@@ -5,6 +5,8 @@ import { readNextConfig, NEXT_CONFIG_FILES, type ConfigValue, type NextConfig } 
 import { babelPluginUsesEvaluate, type BabelExposure } from './babel-exposure.js';
 import { isEdge, runtimeUndecided, segmentRuntime } from './next-segment-runtime.js';
 import { versionFactsFor, type ExposureWhen, type VersionFacts } from './exposure-version-facts.js';
+import { isNextMiddlewareFile } from '../entrypoints/next-root-files.js';
+import { astOf, carrier, cookieUse, forwardedFetch, isLocalSpecifier, redirectSite } from './next-exposure-ast.js';
 
 /**
  * Next.js EXPOSURE checks (Part 1 of the 2026-12-07 round).
@@ -262,20 +264,40 @@ const absent = (facts: NextFacts, id: ExposureFeature, note: string): FeatureRes
   facts.scanComplete ? res(id, 'not-exposed', { note: `${note} (${facts.files.length} source files scanned)` }) : res(id, 'unknown', { note: `${note}, but the source scan was incomplete` });
 
 /**
- * A directive is a STATEMENT: the string alone at the start of a line, or right
- * after `{` / `;`. A mention inside a comment or another string is not one —
- * the corpus's "no server action" case says `'use server'` in a comment.
+ * A directive is a STATEMENT of a directive prologue, read from the AST: the
+ * string in a comment or in another string is not one (the corpus's "no server
+ * action" case says `'use server'` in a comment), and a directive followed by a
+ * comment, preceded by one or behind a BOM is one. The text is only a
+ * pre-filter for what to parse. A file that spells the directive and does not
+ * parse decides nothing.
  */
-const USE_SERVER_RE = /(?:^|[{;])[ \t]*['"]use server['"][ \t]*(?:;|$)/m;
-const USE_CACHE_RE = /(?:^|[{;])[ \t]*['"]use cache(?::[^'"]*)?['"][ \t]*(?:;|$)/m;
+function directiveSites(facts: NextFacts, mention: RegExp, is: (value: string) => boolean, note: string): { ev: ExposureEvidence[]; undecided?: SourceFile } {
+  const ev: ExposureEvidence[] = [];
+  let undecided: SourceFile | undefined;
+  for (const f of facts.files) {
+    if (!mention.test(f.text)) continue;
+    const a = astOf(f);
+    if (!a.parsed) {
+      undecided ??= f;
+      continue;
+    }
+    const d = a.directives.find((x) => is(x.value));
+    if (d && ev.length < 3) ev.push({ file: f.rel, line: d.line, note });
+  }
+  return { ev, ...(undecided ? { undecided } : {}) };
+}
+const useServer = (f: NextFacts) => directiveSites(f, /use server/, (v) => v === 'use server', "a 'use server' directive");
+const useCache = (f: NextFacts) => directiveSites(f, /use cache/, (v) => v === 'use cache' || v.startsWith('use cache:'), "a 'use cache' directive");
+const directiveResult = (f: NextFacts, id: ExposureFeature, d: ReturnType<typeof directiveSites>, name: string): FeatureResult =>
+  d.ev.length ? res(id, 'exposed', ...d.ev) : d.undecided ? res(id, 'unknown', { file: d.undecided.rel, note: `the file spells '${name}' and could not be parsed` }) : absent(f, id, `no '${name}' directive`);
+
+/** Server code of the app, as far as a path can tell: not a root config file, not a test, not a story. */
+const notAppCode = (f: SourceFile) => /^[^/]+\.config\.[cm]?[jt]s$/.test(f.rel) || /(?:^|\/)(?:__tests__|__mocks__|e2e|cypress|tests?)\/|\.(?:test|spec|stories)\.[cm]?[jt]sx?$/.test(f.rel);
 
 const underApp = (f: SourceFile) => /^(src\/)?app\//.test(f.rel);
 const underPages = (f: SourceFile) => /^(src\/)?pages\//.test(f.rel);
-// Next.js resolves the middleware file through `pageExtensions`, whose default
-// includes tsx and jsx, and a custom list gives `middleware.page.ts`. Any
-// `middleware.*` / `proxy.*` source file at the root or in src/ counts — a stray
-// `middleware.test.ts` then reads as middleware, which only over-reports.
-const isMiddlewareFile = (f: SourceFile) => /^(src\/)?(middleware|proxy)\.(?:[\w-]+\.)*(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(f.rel);
+// The shared matcher (`entrypoints/next-root-files.ts`): `middleware.*` / `proxy.*` at the root or in src/.
+const isMiddlewareFile = (f: SourceFile) => isNextMiddlewareFile(f.rel);
 
 
 /** `rewrites()` / `redirects()` entries, flattened; undefined when not evaluable. */
@@ -300,7 +322,9 @@ function productionCommands(facts: NextFacts): { text: string; where: string }[]
     if (facts.scripts[name] !== undefined) out.push({ text: expand(name, new Set()), where: `package.json script "${name}"` });
   }
   for (const d of facts.deployFiles) {
-    const text = d.text.replace(/\b(?:npm|yarn|pnpm)\s+(?:run\s+)?([\w:.-]+)/g, (all, ref: string) => (facts.scripts[ref] !== undefined ? `${all} [= ${expand(ref, new Set())}]` : all));
+    // The exec form (`CMD ["npm", "run", "dev"]`, a compose `command: ['yarn', 'dev']`) is the same command, spelled as a list.
+    const shell = d.text.replace(/\[\s*(?:"[^"\n]*"|'[^'\n]*')(?:\s*,\s*(?:"[^"\n]*"|'[^'\n]*'))*\s*,?\s*\]/g, (list) => [...list.matchAll(/"([^"\n]*)"|'([^'\n]*)'/g)].map((m) => m[1] ?? m[2] ?? '').join(' '));
+    const text = shell.replace(/\b(?:npm|yarn|pnpm)\s+(?:run\s+)?([\w:.-]+)/g, (all, ref: string) => (facts.scripts[ref] !== undefined ? `${all} [= ${expand(ref, new Set())}]` : all));
     out.push({ text, where: d.name });
   }
   return out;
@@ -363,12 +387,25 @@ const DETECTORS: Record<ExposureFeature, Detector> = {
     const id = 'middleware-redirect';
     const mw = f.files.filter(isMiddlewareFile);
     if (!mw.length) return absent(f, id, 'no middleware / proxy file');
+    let unparsed: SourceFile | undefined;
     for (const m of mw) {
-      const hit = /\.redirect\s*\(/.exec(m.text);
-      if (hit) return res(id, 'exposed', { file: m.rel, line: lineAt(m.text, hit.index), note: 'the middleware returns a redirect' });
+      const a = astOf(m);
+      if (!a.parsed) {
+        const hit = /\.redirect\s*\(/.exec(m.text);
+        if (hit) return res(id, 'exposed', { file: m.rel, line: lineAt(m.text, hit.index), note: 'the middleware returns a redirect' });
+        unparsed ??= m;
+        continue;
+      }
+      const hit = redirectSite(a);
+      if (hit) return res(id, 'exposed', { file: m.rel, line: hit.line, note: hit.note });
     }
-    if (mw.some((m) => /from\s+['"]\.\.?\/|require\(\s*['"]\.\.?\//.test(m.text))) return res(id, 'unknown', { file: mw[0]!.rel, note: 'no redirect in the middleware file itself, but it imports local modules that may issue one' });
-    return res(id, 'not-exposed', { file: mw[0]!.rel, note: 'the middleware never calls .redirect()' });
+    if (unparsed) return res(id, 'unknown', { file: unparsed.rel, note: 'the middleware file could not be parsed' });
+    // Any module that is not Next itself may issue the redirect: a local helper, an alias, a package (an auth wrapper).
+    for (const m of mw) {
+      const via = carrier(astOf(m));
+      if (via) return res(id, 'unknown', { file: m.rel, line: via.line, note: `no redirect in the middleware file itself, but it imports ${via.note}, which may issue one` });
+    }
+    return res(id, 'not-exposed', { file: mw[0]!.rel, note: 'the middleware never calls .redirect() and imports nothing that could' });
   },
   'middleware-dynamic-route': (f) => {
     const id = 'middleware-dynamic-route';
@@ -398,12 +435,12 @@ const DETECTORS: Record<ExposureFeature, Detector> = {
     return res(id, 'not-exposed', { file: withMatcher.rel, note: `no matcher (${patterns.join(', ')}) covers a dynamic route` });
   },
   'server-actions': (f) => {
-    const ev = grep(f, USE_SERVER_RE, "a 'use server' directive");
-    return ev.length ? res('server-actions', 'exposed', ...ev) : absent(f, 'server-actions', "no 'use server' directive");
+    return directiveResult(f, 'server-actions', useServer(f), 'use server');
   },
   'edge-server-action': (f) => {
     const id = 'edge-server-action';
-    if (!f.files.some((x) => USE_SERVER_RE.test(x.text))) return absent(f, id, "no 'use server' directive");
+    const actions = useServer(f);
+    if (!actions.ev.length) return directiveResult(f, id, actions, 'use server');
     // The runtime is an EXPORT of the segment file, read from the AST — never a text match.
     const edge = f.files.filter((x) => underApp(x) && isEdge(x.text));
     if (edge.length) return res(id, 'exposed', ...edge.slice(0, 3).map((x) => ({ file: x.rel, line: runtimeLine(x.text), note: "an Edge-runtime segment (export const runtime = 'edge')" })));
@@ -439,8 +476,7 @@ const DETECTORS: Record<ExposureFeature, Detector> = {
     return res(id, 'not-exposed', { ...(f.config.file ? { file: f.config.file } : {}), note: 'no experimental.ppr / cacheComponents / dynamicIO / useCache in next.config' });
   },
   'use-cache': (f) => {
-    const ev = grep(f, USE_CACHE_RE, "a 'use cache' directive");
-    return ev.length ? res('use-cache', 'exposed', ...ev) : absent(f, 'use-cache', "no 'use cache' directive");
+    return directiveResult(f, 'use-cache', useCache(f), 'use cache');
   },
   'root-params': (f) => {
     const ev = grep(f, /['"]next\/root-params['"]/, 'imports next/root-params');
@@ -546,9 +582,20 @@ const DETECTORS: Record<ExposureFeature, Detector> = {
       const at = fetchWithBody(x.text);
       if (at !== undefined) return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, at), note: 'a server-side fetch with a request body' });
     }
-    const wrapped = server.find((x) => /from\s+['"](axios|ky|ofetch|got|undici|node-fetch|wretch)['"]/.test(x.text));
-    if (wrapped) return res(id, 'unknown', { file: wrapped.rel, note: 'server code calls an HTTP client library that may wrap fetch with a body' });
-    return absent(f, id, 'no server-side fetch with a request body under app/');
+    // The cache sits in Next's server-side fetch, wherever it is called from: a helper outside app/
+    // (whether server code calls it is not followed) and a package that may fetch decide nothing.
+    const elsewhere = f.files.filter((x) => !underApp(x) && !underPages(x) && !/^\s*['"]use client['"]/.test(x.text) && !notAppCode(x) && !NEXT_CONFIG_FILES.includes(x.rel));
+    for (const x of elsewhere) {
+      const at = fetchWithBody(x.text);
+      if (at !== undefined) return res(id, 'unknown', { file: x.rel, line: lineAt(x.text, at), note: 'a fetch with a request body in a module outside app/: whether server code calls it is not followed' });
+    }
+    for (const x of [...server, ...elsewhere]) {
+      const a = astOf(x);
+      if (!a.parsed) return res(id, 'unknown', { file: x.rel, note: 'the file could not be parsed: what it imports is not known' });
+      const via = carrier(a, (spec) => !isLocalSpecifier(spec));
+      if (via) return res(id, 'unknown', { file: x.rel, line: via.line, note: `server code imports ${via.note}, which may issue a fetch with a body` });
+    }
+    return absent(f, id, 'no server-side fetch with a request body, and no imported package that could issue one');
   },
   'pages-ssg': (f) => {
     const ev = grep(f, /\bgetStaticProps\b/, 'getStaticProps (SSG/ISR)', underPages);
@@ -581,24 +628,42 @@ const DETECTORS: Record<ExposureFeature, Detector> = {
       if (undecided) return res(id, 'unknown', { file: undecided.rel, note: 'a route exports `runtime` as a non-literal value (or the file does not parse)' });
       return absent(f, id, 'no Edge-runtime route');
     }
+    let undecided: { file: SourceFile; line?: number; note: string } | undefined;
     for (const x of edge) {
-      const m = /\.cookies\s*\.\s*(set|delete)\s*\(/.exec(x.text);
-      if (m) return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, m.index), note: 'an Edge-runtime route sets cookies through the response' });
+      const a = astOf(x);
+      if (!a.parsed) {
+        const m = /\.cookies\s*\.\s*(set|delete)\s*\(/.exec(x.text);
+        if (m) return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, m.index), note: 'an Edge-runtime route sets cookies through the response' });
+        undecided ??= { file: x, note: 'an Edge-runtime route could not be parsed' };
+        continue;
+      }
+      const use = cookieUse(a);
+      if (use.write !== undefined) return res(id, 'exposed', { file: x.rel, line: use.write, note: 'an Edge-runtime route sets cookies (.cookies.set/delete, or cookies() of next/headers)' });
+      if (use.escapes !== undefined) undecided ??= { file: x, line: use.escapes, note: 'an Edge-runtime route binds or passes on a cookie store: a write through that name is not read' };
+      const via = carrier(a);
+      if (via) undecided ??= { file: x, line: via.line, note: `an Edge-runtime route imports ${via.note}, which may set cookies` };
     }
-    if (edge.some((x) => /from\s+['"]\.\.?\//.test(x.text))) return res(id, 'unknown', { file: edge[0]!.rel, note: 'an Edge-runtime route imports local helpers that may set cookies' });
-    return res(id, 'not-exposed', { file: edge[0]!.rel, note: 'Edge-runtime routes do not set cookies' });
+    if (undecided) return res(id, 'unknown', { file: undecided.file.rel, ...(undecided.line ? { line: undecided.line } : {}), note: undecided.note });
+    return res(id, 'not-exposed', { file: edge[0]!.rel, note: 'Edge-runtime routes do not set cookies and import nothing that could' });
   },
   'route-forwards-fetch': (f) => {
     const id = 'route-forwards-fetch';
     const routes = f.files.filter((x) => underApp(x) && /\/route\.(js|ts|mjs)$/.test(x.rel));
     if (!routes.length) return absent(f, id, 'no App Router route handler');
+    let undecided: { file: SourceFile; line?: number; note: string } | undefined;
     for (const x of routes) {
-      const direct = /return\s+(?:await\s+)?fetch\s*\(/.exec(x.text);
-      if (direct) return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, direct.index), note: 'a route handler returns a fetched response unchanged' });
-      const bound = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?fetch\s*\(/.exec(x.text);
-      if (bound && new RegExp(`return\\s+${bound[1]!.replace(/\$/g, '\\$')}\\s*[;\\n}]`).test(x.text))
-        return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, bound.index), note: 'a route handler returns a fetched response unchanged' });
+      const a = astOf(x);
+      if (!a.parsed) {
+        const direct = /return\s+(?:await\s+)?fetch\s*\(/.exec(x.text);
+        if (direct) return res(id, 'exposed', { file: x.rel, line: lineAt(x.text, direct.index), note: 'a route handler returns a fetched response unchanged' });
+        undecided ??= { file: x, note: 'a route handler could not be parsed' };
+        continue;
+      }
+      const fwd = forwardedFetch(a);
+      if (fwd.exposed !== undefined) return res(id, 'exposed', { file: x.rel, line: fwd.exposed, note: 'a route handler returns a fetched response unchanged' });
+      if (fwd.unknown) undecided ??= { file: x, line: fwd.unknown.line, note: fwd.unknown.note };
     }
+    if (undecided) return res(id, 'unknown', { file: undecided.file.rel, ...(undecided.line ? { line: undecided.line } : {}), note: undecided.note });
     return res(id, 'not-exposed', { note: `${routes.length} route handler(s), none returns a fetched response unchanged` });
   },
   'node-image-response': (f) => {

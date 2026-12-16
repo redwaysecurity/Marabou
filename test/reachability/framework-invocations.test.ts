@@ -56,6 +56,20 @@ async function scanWithDeps(files: Record<string, string>, deps: string[]) {
   return scanFrameworkInvocations(written, [], new Set(deps));
 }
 
+/** As {@link scanWithDeps}, with the files named in `entries` as the detected entry points. */
+async function scanWithEntries(files: Record<string, string>, entries: string[], deps: string[]) {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-fw-')));
+  roots.push(dir);
+  const written: string[] = [];
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, content);
+    written.push(abs);
+  }
+  return scanFrameworkInvocations(written, entries.map((e) => path.join(dir, e)), new Set(deps), dir);
+}
+
 const labels = (edges: Awaited<ReturnType<typeof scan>>['edges']) =>
   edges.map((e) => e.model.label).sort();
 
@@ -1288,5 +1302,30 @@ describe("'use server' module exports are framework-invoked (Server Functions)",
   it('is gated on next being a declared dependency', async () => {
     const edges = await scanWithDeps({ 'app/actions.js': "'use server';\nexport async function save() {}\n" }, ['react']);
     expect(edges.filter((e) => e.model.trigger.kind === 'use-server-export')).toEqual([]);
+  });
+});
+
+describe('the files Next.js runs by name export functions the server calls (middleware / proxy / instrumentation)', () => {
+  const callees = (edges: Awaited<ReturnType<typeof scanWithEntries>>) =>
+    edges.filter((e) => e.model.trigger.kind === 'next-root-file-export').map((e) => `${path.basename(e.callee.file)}:${e.callee.startLine}`).sort();
+
+  it('the named export, the default export and an aliased export get an edge from the module scope; other exports do not', async () => {
+    const files = {
+      'proxy.ts': "import { NextResponse } from 'next/server';\nexport function proxy(req) { return NextResponse.next(); }\nexport function helper() {}\nexport const config = { matcher: ['/a'] };\n",
+      'src/middleware.js': "const run = (req) => null;\nexport { run as middleware };\n",
+      'middleware.page.tsx': "export default async function (req) { return null; }\n",
+      'instrumentation.ts': "export async function register() {}\nexport const onRequestError = async (err) => {};\nexport function proxy() {}\n",
+    };
+    const edges = await scanWithEntries(files, Object.keys(files), ['next']);
+    expect(callees(edges)).toEqual(['instrumentation.ts:1', 'instrumentation.ts:2', 'middleware.js:1', 'middleware.page.tsx:1', 'proxy.ts:2']);
+    expect(edges.filter((e) => e.model.trigger.kind === 'next-root-file-export').every((e) => e.caller.file === e.callee.file)).toBe(true);
+  });
+
+  it('only an ENTRY file counts, and only with next declared', async () => {
+    const files = { 'proxy.ts': 'export function proxy(req) { return null; }\n', 'lib/middleware.ts': 'export function middleware(req) { return null; }\n' };
+    // lib/middleware.ts is a helper that happens to carry the name: not a file Next runs, so not an entry.
+    expect(callees(await scanWithEntries(files, ['proxy.ts'], ['next']))).toEqual(['proxy.ts:1']);
+    expect(callees(await scanWithEntries(files, [], ['next']))).toEqual([]);
+    expect(callees(await scanWithEntries(files, ['proxy.ts'], ['react']))).toEqual([]);
   });
 });

@@ -47,6 +47,7 @@ def main():
         flags = []
         if settings.get('runtimeScripts'): flags += ['--runtime-scripts', *settings['runtimeScripts']]
         if settings.get('appPackages'): flags += ['--app-packages', *settings['appPackages']]
+        if settings.get('servedDirs'): flags += ['--served-dir', *settings['servedDirs']]
         return flags
     jobs = [(cid, os.path.join(CORPUS, corpus[cid]['path']), corpus[cid]['package'], common + EXTRA_FLAGS.get(cid, []) + case_flags(cid)) for cid in ids]
     for spec in a.project:

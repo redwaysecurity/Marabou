@@ -49,6 +49,7 @@ export interface Project {
   appPackages: string[];
   /** package.json scripts analysed as app runtime (a custom production server). */
   runtimeScripts: string[];
+  servedDirs?: string[];
   /** Declared deployment; null = self-hosted (the conservative default). */
   deployment: 'self-hosted' | 'managed' | null;
   hostOs: 'windows' | 'linux' | 'macos' | null;
@@ -83,6 +84,10 @@ export interface ProjectWithCounts extends Project {
   verdictCounts: { exploitable: number; reachable: number; unknown: number; notReachable: number };
   /** When the project was most recently scanned (null if never). */
   lastScannedAt: string | null;
+  /** The newest package analysis: when it started, and `running` while any
+   *  analysis of the project is queued or running. Null when none ever ran;
+   *  absent from a server not yet restarted after this field was added. */
+  lastAnalysis?: { at: string; status: 'done' | 'running' | 'failed' } | null;
 }
 
 /** A vulnerability's exploitability state within one scan (for scan diffs). */

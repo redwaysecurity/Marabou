@@ -29,3 +29,5 @@ diag*.txt
 # Referência interna gerada sob demanda (tabela de lacunas + PDF), não é documentação do projeto.
 marabou-gaps.pdf
 marabou-gaps.md
+/node_modules
+/web/node_modules

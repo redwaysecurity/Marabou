@@ -1,0 +1,1 @@
+{ "name": "web-alias-worker-wrapper", "private": true, "version": "1.0.0", "type": "module", "dependencies": { "lodash": "4.17.15" } }

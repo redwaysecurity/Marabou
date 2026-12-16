@@ -547,3 +547,79 @@ describe('the runtime a file selects is read from its EXPORTS (AST), never from 
   });
 });
 
+
+describe('what a text match missed is read from the AST; what the AST cannot decide is unknown (text-detection audit, item 3)', () => {
+  const run = async (id: ExposureFeature, files: Files, opts: ExposureOptions = {}) => (await evaluateFeature(id, await collectNextFacts(await project(files), opts), WHEN)).outcome;
+  const EDGE = "export const runtime = 'edge';\n";
+
+  it('a directive is a directive whatever follows it on the line or precedes it in the file', async () => {
+    const body = 'export async function save() {}\n';
+    expect(await run('server-actions', { 'app/a.js': `'use server' // actions of the form\n${body}` })).toBe('exposed');
+    expect(await run('server-actions', { 'app/a.js': `﻿'use server';\n${body}` })).toBe('exposed');
+    expect(await run('server-actions', { 'app/a.js': `/* generated */ "use server"\n${body}` })).toBe('exposed');
+    expect(await run('use-cache', { 'app/a.js': `'use cache' // one hour\n${body}` })).toBe('exposed');
+    expect(await run('use-cache', { 'app/a.js': `export async function load() { /* c */ 'use cache: remote'\n return 1; }\n` })).toBe('exposed');
+    expect(await run('edge-server-action', { 'app/a.js': `'use server' // x\n${body}`, 'app/page.jsx': `${EDGE}export default () => null;\n` })).toBe('exposed');
+    // A string that is not a directive stays out; a file that does not parse and spells it decides nothing.
+    expect(await run('server-actions', { 'app/a.js': "const s = 'use server';\nexport default s;\n" })).toBe('not-exposed');
+    expect(await run('server-actions', { 'app/a.js': "'use server'\nexport async function ( {\n" })).not.toBe('not-exposed');
+  });
+
+  it('dev-server-in-production: an exec-form command is a command', async () => {
+    const scripts = PKG({ build: 'next build', start: 'next start', dev: 'next dev' });
+    expect(await run('dev-server-in-production', { 'package.json': scripts, Dockerfile: 'FROM node:22\nCMD ["npm", "run", "dev"]\n' })).toBe('exposed');
+    expect(await run('dev-server-in-production', { 'package.json': scripts, Dockerfile: 'FROM node:22\nENTRYPOINT ["npx","next","dev","-p","80"]\n' })).toBe('exposed');
+    expect(await run('dev-server-in-production', { 'package.json': scripts, 'compose.yml': "services:\n  web:\n    command: ['yarn', 'dev']\n" })).toBe('exposed');
+    expect(await run('dev-server-in-production', { 'package.json': scripts, Dockerfile: 'FROM node:22\nCMD ["npm", "run", "start"]\n' })).toBe('not-exposed');
+  });
+
+  it('middleware-redirect: any import that could issue the redirect leaves it unknown', async () => {
+    const mw = (head: string, body = 'return NextResponse.next();') => ({ 'middleware.ts': `import { NextResponse } from 'next/server';\n${head}\nexport function middleware(req) { ${body} }\n` });
+    expect(await run('middleware-redirect', mw("import { guard } from '@/lib/guard';", 'return guard(req);'))).toBe('unknown');
+    expect(await run('middleware-redirect', mw("import { withAuth } from 'next-auth/middleware';", 'return withAuth(req);'))).toBe('unknown');
+    expect(await run('middleware-redirect', mw("const guard = require('~/guard');", 'return guard(req);'))).toBe('unknown');
+    expect(await run('middleware-redirect', mw("export { middleware as inner } from 'acme-edge';"))).toBe('unknown');
+    expect(await run('middleware-redirect', mw('', 'return (await import(req.nextUrl.pathname)).default(req);'))).toBe('unknown');
+    // Nothing but Next itself, types and builtins: the file is the whole story.
+    expect(await run('middleware-redirect', mw("import type { Session } from '@/lib/session';\nimport { Buffer } from 'node:buffer';"))).toBe('not-exposed');
+    expect(await run('middleware-redirect', mw('// return NextResponse.redirect(url) was removed'))).toBe('not-exposed');
+    expect(await run('middleware-redirect', mw('', "return Response['redirect'](new URL('/login', req.url));"))).toBe('exposed');
+    expect(await run('middleware-redirect', mw('', "return new Response(null, { status: 307, headers: { Location: '/login' } });"))).toBe('exposed');
+  });
+
+  it('edge-cookies: cookies() from next/headers counts, and an import that could set one leaves it unknown', async () => {
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { cookies } from 'next/headers';\n${EDGE}export async function GET() { (await cookies()).set('sid', 'x'); return Response.json({}); }\n` })).toBe('exposed');
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { cookies } from 'next/headers';\n${EDGE}export async function GET() { cookies().delete('sid'); return Response.json({}); }\n` })).toBe('exposed');
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { cookies } from 'next/headers';\n${EDGE}export async function GET() { const jar = await cookies(); jar.set('sid', 'x'); return Response.json({}); }\n` })).toBe('unknown');
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { login } from '@/lib/session';\n${EDGE}export async function GET() { return login(); }\n` })).toBe('unknown');
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { serialize } from 'cookie';\n${EDGE}export async function GET() { return Response.json({}); }\n` })).toBe('unknown');
+    expect(await run('edge-cookies', { 'app/api/s/route.js': `import { NextResponse } from 'next/server';\n${EDGE}export async function GET() { return NextResponse.json({}); }\n` })).toBe('not-exposed');
+  });
+
+  it('server-fetch-with-body: a helper outside app/, or a package that may fetch, leaves it unknown', async () => {
+    const page = (head: string) => ({ 'app/page.jsx': `${head}\nexport default async function P() { return null; }\n` });
+    const helper = "export const save = (x) => fetch('https://u.example.test', { method: 'POST', body: JSON.stringify(x) });\n";
+    expect(await run('server-fetch-with-body', { ...page("import { save } from '@/lib/api';"), 'lib/api.js': helper })).toBe('unknown');
+    expect(await run('server-fetch-with-body', { ...page("import { save } from '../lib/api';"), 'src/lib/api.ts': helper })).toBe('unknown');
+    expect(await run('server-fetch-with-body', page("import { createClient } from '@supabase/supabase-js';"))).toBe('unknown');
+    expect(await run('server-fetch-with-body', { ...page("import { db } from '@/lib/db';"), 'lib/db.js': "import { createClient } from '@supabase/supabase-js';\nexport const db = createClient();\n" })).toBe('unknown');
+    // A client module, a test and a root config file are not server code of the app.
+    expect(await run('server-fetch-with-body', { ...page(''), 'components/form.jsx': `'use client';\n${helper}`, 'lib/api.test.js': helper, 'tailwind.config.js': "module.exports = require('tailwindcss/defaultConfig');\n" })).toBe('not-exposed');
+    expect(await run('server-fetch-with-body', page("import Link from 'next/link';\nimport { cache } from 'react';\nimport './globals.css';\nimport type { User } from 'acme-types';"))).toBe('not-exposed');
+  });
+
+  it('route-forwards-fetch: every way a handler returns a fetched response, and unknown when the response comes from elsewhere', async () => {
+    const route = (text: string) => ({ 'app/api/p/route.js': text });
+    expect(await run('route-forwards-fetch', route("export const GET = () => fetch('https://up.example.test');\n"))).toBe('exposed');
+    expect(await run('route-forwards-fetch', route("export const GET = async (req) => await fetch(new URL(req.url).searchParams.get('u'));\n"))).toBe('exposed');
+    expect(await run('route-forwards-fetch', route("export async function GET() { const upstream = await fetch('https://up.example.test');\n  return upstream\n}\n"))).toBe('exposed');
+    expect(await run('route-forwards-fetch', route("export async function GET(req) { return req.headers.get('x') ? fetch('https://a.example.test') : new Response('no'); }\n"))).toBe('exposed');
+    expect(await run('route-forwards-fetch', route("export { GET } from '@/lib/proxy';\n"))).toBe('unknown');
+    expect(await run('route-forwards-fetch', route("import { proxy } from '@/lib/proxy';\nexport async function GET(req) { return proxy(req); }\n"))).toBe('unknown');
+    expect(await run('route-forwards-fetch', route("import { handlers } from 'acme-auth';\nexport const { GET, POST } = handlers;\n"))).toBe('unknown');
+    expect(await run('route-forwards-fetch', route("import { wrap } from '../../../lib/wrap';\nexport const GET = wrap(async () => new Response('ok'));\n"))).toBe('unknown');
+    expect(await run('route-forwards-fetch', route("export async function GET() { const r = await fetch('https://up.example.test'); return relay(r); }\nfunction relay(x) { return x; }\n"))).toBe('unknown');
+    // A response rebuilt from the upstream's data is not the upstream's response.
+    expect(await run('route-forwards-fetch', route("import { NextResponse } from 'next/server';\nimport { db } from '@/lib/db';\nexport async function GET() { const r = await fetch('https://up.example.test'); const rows = await db.all(); return NextResponse.json({ up: await r.json(), rows }); }\n"))).toBe('not-exposed');
+  });
+});

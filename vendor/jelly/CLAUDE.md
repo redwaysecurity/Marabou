@@ -24,3 +24,11 @@ Fork deltas Marabou depends on (full table in `SETUP.md`):
 6. **`-v` file validation at load time** (`typings/vulnerabilities.ts#validateVulnerabilities`): a
    descriptor without `osv`/`npm` or a TAPIR pattern file handed to `-v` exits -1 immediately instead of
    dying in `saveMatches` after a full run. Missing `patterns`/`loc` is an aggregated WARNING.
+7. **`--resolution-map <file>`** (`misc/resolutionmap.ts`, `analysis/operations.ts#mappedModules`,
+   the two re-export cases in `astvisitor.ts`): `{ imports: { file: { request: [files] } }, sites:
+   { file: { "line:column": [files] } } }`, absolute paths, a site being where a non-literal
+   `require(...)`/`import(...)` CALL starts (Babel coordinates — the argument's own `loc` is not
+   reliable after Jelly's preprocessing). The targets are ADDED to the module Jelly resolved itself
+   (same require edge, same exports flow), are subject to basedir and the scope filter like any
+   module, and a site is consulted whatever the approx hints say. Its one warning carries the
+   `Warning:` prefix on purpose (`jelly-log-levels.test.ts`).

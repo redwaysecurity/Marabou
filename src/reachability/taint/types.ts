@@ -607,6 +607,13 @@ export interface PromiseValueBridge {
 
 /** Input to the taint subprocess / analyzeTaint. */
 export interface TaintRunInput {
+  /**
+   * The load closure's module resolutions (aliases, extra conditions, unbuilt
+   * workspace sources, pattern `import()` targets), for a pass that solves with
+   * Jelly itself — the same map pass 1 ran with (`RunJellyOptions.resolutionMap`).
+   * A pass that READS pass 1's artifact or fixpoint already has them in it.
+   */
+  resolutionMap?: { imports: Record<string, Record<string, string[]>>; sites: Record<string, Record<string, string[]>> };
   projectPath: string;
   /** App source files to analyze (the resolved module closure). */
   appFiles: string[];

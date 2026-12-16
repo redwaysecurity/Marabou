@@ -62,6 +62,8 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
       // closure descends into them and the taint pass can see their sources/sinks.
       appPackages: params.appPackages,
       ...(params.runtimeScripts?.length ? { runtimeScripts: params.runtimeScripts } : {}),
+      ...(params.servedDirs?.length ? { servedDirs: params.servedDirs } : {}),
+      ...(params.alignToLoadClosure === false ? { alignToLoadClosure: false } : {}),
       entryPoints: params.entryPoints,
       jellyBin: params.jellyBin,
       timeoutSec: params.timeoutSec,
@@ -90,6 +92,7 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
             precomputed: {
               entryPoints: params.precomputed.entryPoints,
               analysisEntries: params.precomputed.analysisEntries,
+              ...(params.precomputed.alignment ? { alignment: params.precomputed.alignment } : {}),
               platform: params.precomputed.platform,
               ...(params.precomputed.loadClosure
                 ? {
@@ -98,6 +101,12 @@ async function handleStart(params: StartMessage['params']): Promise<void> {
                       loadedPackages: new Set(params.precomputed.loadClosure.loadedPackages),
                       ...(params.precomputed.loadClosure.dynamicLoadBlockers
                         ? { dynamicLoadBlockers: params.precomputed.loadClosure.dynamicLoadBlockers }
+                        : {}),
+                      ...(params.precomputed.loadClosure.boundedNote
+                        ? { boundedNote: params.precomputed.loadClosure.boundedNote }
+                        : {}),
+                      ...(params.precomputed.loadClosure.bundleRuleOff
+                        ? { bundleRuleOff: params.precomputed.loadClosure.bundleRuleOff }
                         : {}),
                       ...(params.precomputed.loadClosure.unresolved
                         ? { unresolved: params.precomputed.loadClosure.unresolved }

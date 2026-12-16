@@ -126,6 +126,10 @@ unknown key is a 400 naming it), so raising one setting never clears another.
 - `scriptAnalysis` (`projects.script_analysis`): NULL = script contexts only; `analyze` = `withContexts`
   also runs phase B for the job's package through `ctx.forkRunner`, OUTSIDE the queue (it belongs to the
   job; a pass that dies is that context's `unknown`).
+- `servedDirs` (`projects.served_dirs`): project-relative directories a backend serves beyond the
+  build output. Validated in `routes/projects.ts` (inside the project: no absolute path, no `..`),
+  part of the `getLoadClosure` cache key, and a job param (`servedDirs`) because the server's fork
+  recomputes the closure. The CLI's `--served-dir` reaches the same `computeLoadClosure` option.
 - `runtimeScripts` (`projects.runtime_scripts`): package.json scripts that run in production; their
   entries join the app's (job param `runtimeScripts` AND the fast path's `getLoadClosure`, keyed by
   them). Every other script is an npm-script context attached by `withContexts` before

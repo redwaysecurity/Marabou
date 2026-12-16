@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   cancelAnalysis,
@@ -12,6 +12,7 @@ import {
   runScan,
   setAppPackages,
   setRuntimeScripts,
+  setServedDirs,
   setDeployment,
   setApproxTimeout,
   setApproxModuleTimeout,
@@ -20,6 +21,7 @@ import {
 } from '../api';
 import type { Overview, Project, Scan, ScanTrendPoint } from '../types';
 import { SEVERITY_META, bySeverityDesc } from '../severity';
+import { ChipListEditor } from '../components/ChipListEditor';
 import { SpecGapCard } from '../components/SpecGapCard';
 import { UnresolvedCard } from '../components/UnresolvedCard';
 import { SpecMultiSelect } from '../components/SpecMultiSelect';
@@ -740,21 +742,7 @@ export function ProjectView() {
         )}
       </div>
 
-      {project && (
-        <AppPackagesCard
-          project={project}
-          disabled={anyRunning || scanning}
-          onSaved={setProject}
-        />
-      )}
-
-      {project && (
-        <RuntimeScriptsCard
-          project={project}
-          disabled={anyRunning || scanning}
-          onSaved={setProject}
-        />
-      )}
+      {project && <ApplicationScope project={project} disabled={anyRunning || scanning} onSaved={setProject} />}
 
       {/* Spec coverage — advisories no spec can answer. Placed ABOVE the analysis
           controls: an uncovered advisory never reaches the table below, so the
@@ -1084,165 +1072,17 @@ export function ProjectView() {
   );
 }
 
-/**
- * Packages that ARE the application — a micro-frontend whose pages only wrap private
- * packages (`@acme/*`). The app module closure stops at the dependency boundary by
- * design, and it also feeds the taint pass, so for such an app the analysis sees only
- * the shell: no user-input sources, no sinks, every finding `unknown`. Naming those
- * packages here makes the closure descend into them.
- *
- * Deliberately NOT the same thing as the per-package analysis scope below (which is
- * derived from the vulnerable package's dependency path).
- */
-function RuntimeScriptsCard({
-  project,
-  disabled,
-  onSaved,
-}: {
-  project: Project;
-  disabled: boolean;
-  onSaved: (p: Project) => void;
-}) {
-  const names = project.runtimeScripts ?? [];
-  const [draft, setDraft] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const persist = async (next: string[]) => {
-    setSaving(true);
-    setErr(null);
-    try {
-      onSaved(await setRuntimeScripts(project.id, next));
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  };
-  // Saves on Enter, Add AND blur — the same rule as the app-packages field.
-  const add = async () => {
-    const more = draft.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-    if (more.length === 0) return;
-    setDraft('');
-    await persist([...new Set([...names, ...more])]);
-  };
-  return (
-    <div className="card">
-      <p className="eyebrow" style={{ margin: 0 }}>Application scope</p>
-      <h2 style={{ margin: '2px 0 0' }}>Runtime scripts</h2>
-      <p className="muted small" style={{ margin: '4px 0 12px' }}>
-        <code>package.json</code> scripts that run <b>in production</b> — a custom server started with{' '}
-        <code>npm run serve</code>. Their entry files are analysed as part of the app runtime. Every
-        other script is reported separately, as an <b>npm-script context</b> on each finding, and never
-        changes the app-runtime verdict. Leave empty when production runs only the app's own entry.
-      </p>
-      {names.length > 0 && (
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-          {names.map((n) => (
-            <span key={n} className="pill mono" style={{ display: 'inline-flex', gap: 6 }}>
-              {n}
-              <button className="ghost pill-x" title={`Remove ${n}`} disabled={disabled || saving} onClick={() => persist(names.filter((x) => x !== n))}>
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <input
-          style={{ flex: '1 1 320px' }}
-          placeholder="serve  start:prod  (script names, space or comma separated)"
-          value={draft}
-          disabled={disabled || saving}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              add();
-            }
-          }}
-          onBlur={() => void add()}
-        />
-        <button className="accent" disabled={disabled || saving || !draft.trim()} onClick={add}>
-          {saving ? 'Saving…' : 'Add'}
-        </button>
-      </div>
-      <div className="row" style={{ gap: 12, flexWrap: 'wrap', marginTop: 14, alignItems: 'center' }}>
-        <label className="small">
-          Deployment{' '}
-          <select
-            value={project.deployment ?? 'self-hosted'}
-            disabled={disabled || saving}
-            title="Advisories that only affect self-hosted deployments read not-exposed only when this is set to managed. Never inferred."
-            onChange={async (e) => onSaved(await setDeployment(project.id, { deployment: e.target.value === 'managed' ? 'managed' : null }))}
-          >
-            <option value="self-hosted">self-hosted (default)</option>
-            <option value="managed">managed hosting</option>
-          </select>
-        </label>
-        <label className="small" title="Off by default. When on, each npm script that loads a vulnerable package gets its own analysis pass (slower): reachable / data flow from argv, env, file reads and stdin.">
-          <input
-            type="checkbox"
-            checked={project.scriptAnalysis === 'analyze'}
-            disabled={disabled || saving}
-            onChange={async (e) => onSaved(await setDeployment(project.id, { scriptAnalysis: e.target.checked ? 'analyze' : null }))}
-          />{' '}
-          Analyse npm scripts
-        </label>
-        <label className="small" title="On by default. localStorage / sessionStorage reads count as a lower-trust source, consulted only for a vulnerable call no direct source reaches. Such a finding is review level: labelled, filterable, never confirmed. Applies to the next analysis.">
-          <input
-            type="checkbox"
-            checked={project.storageSources !== false}
-            disabled={disabled || saving}
-            onChange={async (e) => onSaved(await setDeployment(project.id, { storageSources: e.target.checked }))}
-          />{' '}
-          Stored data as a source (review level)
-        </label>
-        <label className="small">
-          Production host OS{' '}
-          <select
-            value={project.hostOs ?? ''}
-            disabled={disabled || saving}
-            onChange={async (e) => onSaved(await setDeployment(project.id, { hostOs: (e.target.value || null) as 'windows' | 'linux' | 'macos' | null }))}
-          >
-            <option value="">not declared</option>
-            <option value="linux">Linux</option>
-            <option value="windows">Windows</option>
-            <option value="macos">macOS</option>
-          </select>
-        </label>
-      </div>
-      {err && <p className="error" style={{ margin: '10px 0 0' }}>{err}</p>}
-    </div>
-  );
-}
-
-function AppPackagesCard({
-  project,
-  disabled,
-  onSaved,
-}: {
-  project: Project;
-  disabled: boolean;
-  onSaved: (p: Project) => void;
-}) {
-  // The saved list comes straight from the project prop (re-synced whenever the
-  // project reloads) — no local mirror to drift out of sync.
-  const pkgs = project.appPackages ?? [];
-  const [draft, setDraft] = useState('');
+/** One PATCH per change, with the error shown beside the field — the save rule every scope setting shares. */
+function useSave(project: Project, onSaved: (p: Project) => void) {
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-
-  // Persist immediately on every add/remove — no separate "Save" step to forget
-  // (a change left unsaved was silently ignored by the next scan, so the packages
-  // "disappeared"). The next analysis reads appPackages from the persisted project.
-  const persist = async (next: string[]) => {
+  const save = async (call: () => Promise<Project>) => {
     setSaving(true);
     setErr(null);
     setSaved(false);
     try {
-      const updated = await setAppPackages(project.id, next);
-      onSaved(updated);
+      onSaved(await call());
       setSaved(true);
     } catch (e) {
       setErr((e as Error).message);
@@ -1250,96 +1090,244 @@ function AppPackagesCard({
       setSaving(false);
     }
   };
+  return { saving, err, saved, save, projectId: project.id };
+}
 
-  // Accept a paste of several names at once (comma / whitespace separated).
-  //
-  // Commits on Enter, on the Add button, AND on BLUR. The blur case is the one
-  // that matters: this field used to require an explicit Enter/Add, so typing a
-  // scope and going straight to "Run scan" left the text sitting in the box,
-  // visibly filled and entirely unsaved. Measured on a real run — the scan came
-  // back byte-identical to the one before it (same 102 entry files, same 77
-  // ignored modules, same 0 flows), because `appPackages` never reached the
-  // database. The neighbouring approx-timeout field already saved on blur, so
-  // two fields on the same page disagreed about what "typed" meant.
-  //
-  // Re-entrant by design: clicking Add blurs the input first, so `add` runs from
-  // the blur, clears the draft, and the click then finds nothing left to do (the
-  // empty-draft guard below, and the button disabling itself). Committing twice
-  // would be harmless anyway — `persist` writes a Set.
-  const add = async () => {
-    const names = draft.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-    if (names.length === 0) return;
-    setDraft('');
-    await persist([...new Set([...pkgs, ...names])]);
-  };
-  const remove = (p: string) => persist(pkgs.filter((x) => x !== p));
-
+/** The frame of one scope setting: title, a one-line summary, the control, and the long explanation behind "Learn more". */
+function ScopeCard({ title, summary, more, children }: { title: string; summary: ReactNode; more?: ReactNode; children: ReactNode }) {
   return (
-    <div className="card">
-      <p className="eyebrow" style={{ margin: 0 }}>Application scope</p>
-      <h2 style={{ margin: '2px 0 0' }}>App packages</h2>
-      <p className="muted small" style={{ margin: '4px 0 12px' }}>
-        Private packages that are part of <b>this app</b>, not third-party dependencies — a
-        micro-frontend whose pages only wrap <code>@scope/*</code> packages. The analysis descends
-        into them, so their code is analysed and <b>their user input becomes visible to the data-flow
-        pass</b>. Without this, such an app is just a shell: no sources, no sinks, everything{' '}
-        <code>unknown</code>. Leave empty for a normal app — it makes the analysis considerably
-        slower.
-      </p>
-      <p className="muted small" style={{ margin: '-6px 0 12px' }}>
-        Use an exact name (<code>@acme/ui</code>) or a whole scope (<code>@acme/*</code>). A bare{' '}
-        <code>*</code> is rejected — that would treat every dependency as your code.
-      </p>
-
-      {pkgs.length > 0 && (
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-          {pkgs.map((p) => (
-            <span key={p} className="pill mono" style={{ display: 'inline-flex', gap: 6 }}>
-              {p}
-              <button
-                className="ghost pill-x"
-                title={`Remove ${p}`}
-                disabled={disabled || saving}
-                onClick={() => remove(p)}
-              >
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
+    <div className="card scope-card">
+      <h3 className="scope-title">{title}</h3>
+      <p className="scope-summary muted small">{summary}</p>
+      {children}
+      {more && (
+        <details className="scope-more">
+          <summary>Learn more</summary>
+          <div className="muted small">{more}</div>
+        </details>
       )}
+    </div>
+  );
+}
 
-      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <input
-          style={{ flex: '1 1 320px' }}
-          placeholder="@acme/*  or  @acme/ui @acme/common  (space or comma separated)"
-          value={draft}
-          disabled={disabled || saving}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              add();
-            }
-          }}
-          onBlur={() => void add()}
-        />
-        <button className="accent" disabled={disabled || saving || !draft.trim()} onClick={add}>
-          {saving ? 'Saving…' : 'Add'}
-        </button>
+/**
+ * The project's "Application scope" settings, as one section: the three lists
+ * side by side and the single-value options grouped in one card. Every control
+ * saves on its own, as before; nothing here changes what is sent.
+ */
+function ApplicationScope({ project, disabled, onSaved }: { project: Project; disabled: boolean; onSaved: (p: Project) => void }) {
+  return (
+    <section className="app-scope" aria-labelledby="app-scope-title">
+      <div className="app-scope-head">
+        <p className="eyebrow" id="app-scope-title" style={{ margin: 0 }}>Application scope</p>
+        {disabled && <span className="muted small">Locked while an analysis is running.</span>}
       </div>
+      <div className="app-scope-grid">
+        <AppPackagesCard project={project} disabled={disabled} onSaved={onSaved} />
+        <ServedDirsCard project={project} disabled={disabled} onSaved={onSaved} />
+        <RuntimeScriptsCard project={project} disabled={disabled} onSaved={onSaved} />
+        <ScopeOptionsCard project={project} disabled={disabled} onSaved={onSaved} />
+      </div>
+    </section>
+  );
+}
 
-      {err && <p className="error" style={{ margin: '10px 0 0' }}>{err}</p>}
+type ScopeCardProps = { project: Project; disabled: boolean; onSaved: (p: Project) => void };
+
+/**
+ * Directories a backend serves beyond the build output (a Go/Java/PHP server
+ * that also serves `public/vendor`). The scan cannot see them from the
+ * JavaScript project, so they are declared here; the load closure follows them.
+ */
+function ServedDirsCard({ project, disabled, onSaved }: ScopeCardProps) {
+  const { saving, err, save } = useSave(project, onSaved);
+  return (
+    <ScopeCard
+      title="Served directories"
+      summary={<>Directories a backend serves <b>beyond the build output</b>.</>}
+      more={
+        <>
+          A server in another language that also serves <code>public/vendor</code>. Their files are followed like
+          copied files: a package they import, or name by a <code>node_modules/…</code> path, counts as loaded and
+          is never reported not-reachable. Leave empty when the page is served only its build output.
+        </>
+      }
+    >
+      <ChipListEditor
+        label="Served directories"
+        values={project.servedDirs ?? []}
+        onChange={(next) => save(() => setServedDirs(project.id, next))}
+        placeholder="public/vendor"
+        emptyText="None — only the build output is served."
+        help="Project-relative; space or comma separated."
+        disabled={disabled}
+        saving={saving}
+      />
+      {err && <p className="error scope-error">{err}</p>}
+    </ScopeCard>
+  );
+}
+
+/** package.json scripts that run in production: their entry files are app-runtime entries. */
+function RuntimeScriptsCard({ project, disabled, onSaved }: ScopeCardProps) {
+  const { saving, err, save } = useSave(project, onSaved);
+  return (
+    <ScopeCard
+      title="Runtime scripts"
+      summary={<><code>package.json</code> scripts that run <b>in production</b>.</>}
+      more={
+        <>
+          A custom server started with <code>npm run serve</code>. Their entry files are analysed as part of the
+          app runtime. Every other script is reported separately, as an <b>npm-script context</b> on each finding,
+          and never changes the app-runtime verdict. Leave empty when production runs only the app's own entry.
+        </>
+      }
+    >
+      <ChipListEditor
+        label="Runtime scripts"
+        values={project.runtimeScripts ?? []}
+        onChange={(next) => save(() => setRuntimeScripts(project.id, next))}
+        placeholder="serve"
+        emptyText="None — production runs only the app's own entry."
+        help="Script names; space or comma separated."
+        disabled={disabled}
+        saving={saving}
+      />
+      {err && <p className="error scope-error">{err}</p>}
+    </ScopeCard>
+  );
+}
+
+/**
+ * Packages that ARE the application — a micro-frontend whose pages only wrap private
+ * packages (`@acme/*`). The app module closure stops at the dependency boundary by
+ * design, and it also feeds the taint pass, so for such an app the analysis sees only
+ * the shell: no user-input sources, no sinks, every finding `unknown`. Naming those
+ * packages here makes the closure descend into them.
+ *
+ * Deliberately NOT the same thing as the per-package analysis scope (which is
+ * derived from the vulnerable package's dependency path).
+ *
+ * Saves on every add/remove, and commits on Enter, Add AND blur (in
+ * `ChipListEditor`): a scope typed and left in the box used to reach no scan —
+ * the run came back byte-identical to the one before it.
+ */
+function AppPackagesCard({ project, disabled, onSaved }: ScopeCardProps) {
+  const { saving, err, saved, save } = useSave(project, onSaved);
+  return (
+    <ScopeCard
+      title="App packages"
+      summary={<>Private packages that are part of <b>this app</b>, not third-party dependencies.</>}
+      more={
+        <>
+          <p style={{ margin: '0 0 6px' }}>
+            A micro-frontend whose pages only wrap <code>@scope/*</code> packages. The analysis descends into them,
+            so their code is analysed and <b>their user input becomes visible to the data-flow pass</b>. Without
+            this, such an app is just a shell: no sources, no sinks, everything <code>unknown</code>. Leave empty
+            for a normal app — it makes the analysis considerably slower.
+          </p>
+          <p style={{ margin: 0 }}>
+            Use an exact name (<code>@acme/ui</code>) or a whole scope (<code>@acme/*</code>). A bare <code>*</code>{' '}
+            is rejected — that would treat every dependency as your code.
+          </p>
+        </>
+      }
+    >
+      <ChipListEditor
+        label="App packages"
+        values={project.appPackages ?? []}
+        onChange={(next) => save(() => setAppPackages(project.id, next))}
+        placeholder="@acme/*"
+        emptyText="None — the app's own code only."
+        help={<>An exact name or a whole scope (<code>@acme/*</code>); space or comma separated.</>}
+        disabled={disabled}
+        saving={saving}
+      />
+      {err && <p className="error scope-error">{err}</p>}
       {saved && !err && (
-        <p className="muted small" style={{ margin: '10px 0 0' }}>
+        <p className="muted small scope-saved" role="status">
           Saved. Takes effect on the <b>next</b> analysis — re-run the scan to apply it.
         </p>
       )}
-      {disabled && (
-        <p className="muted small" style={{ margin: '10px 0 0' }}>
-          Locked while an analysis is running.
-        </p>
-      )}
-    </div>
+    </ScopeCard>
+  );
+}
+
+/** The single-value scope settings, grouped: deployment, host OS, npm-script analysis, the stored tier. */
+function ScopeOptionsCard({ project, disabled, onSaved }: ScopeCardProps) {
+  const { saving, err, save } = useSave(project, onSaved);
+  const off = disabled || saving;
+  return (
+    <ScopeCard
+      title="Analysis options"
+      summary="Where the app runs, and two optional passes."
+      more={
+        <ul className="scope-more-list">
+          <li>
+            <b>Deployment.</b> Advisories that only affect self-hosted deployments read not-exposed only when this
+            is set to managed. Never inferred.
+          </li>
+          <li>
+            <b>Production host OS.</b> Used by the exposure checks of advisories that depend on the operating system.
+          </li>
+          <li>
+            <b>Analyse npm scripts.</b> Off by default. When on, each npm script that loads a vulnerable package
+            gets its own analysis pass (slower): reachable / data flow from argv, env, file reads and stdin.
+          </li>
+          <li>
+            <b>Stored data as a source.</b> On by default. localStorage / sessionStorage reads count as a
+            lower-trust source, consulted only for a vulnerable call no direct source reaches. Such a finding is
+            review level: labelled, filterable, never confirmed. Applies to the next analysis.
+          </li>
+        </ul>
+      }
+    >
+      <div className="scope-options">
+        <label className="scope-option">
+          <span>Deployment</span>
+          <select
+            value={project.deployment ?? 'self-hosted'}
+            disabled={off}
+            title="Advisories that only affect self-hosted deployments read not-exposed only when this is set to managed. Never inferred."
+            onChange={(e) => save(() => setDeployment(project.id, { deployment: e.target.value === 'managed' ? 'managed' : null }))}
+          >
+            <option value="self-hosted">self-hosted (default)</option>
+            <option value="managed">managed hosting</option>
+          </select>
+        </label>
+        <label className="scope-option">
+          <span>Production host OS</span>
+          <select
+            value={project.hostOs ?? ''}
+            disabled={off}
+            onChange={(e) => save(() => setDeployment(project.id, { hostOs: (e.target.value || null) as 'windows' | 'linux' | 'macos' | null }))}
+          >
+            <option value="">not declared</option>
+            <option value="linux">Linux</option>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+          </select>
+        </label>
+        <label className="scope-option check" title="Off by default. When on, each npm script that loads a vulnerable package gets its own analysis pass (slower): reachable / data flow from argv, env, file reads and stdin.">
+          <input
+            type="checkbox"
+            checked={project.scriptAnalysis === 'analyze'}
+            disabled={off}
+            onChange={(e) => save(() => setDeployment(project.id, { scriptAnalysis: e.target.checked ? 'analyze' : null }))}
+          />
+          <span>Analyse npm scripts</span>
+        </label>
+        <label className="scope-option check" title="On by default. localStorage / sessionStorage reads count as a lower-trust source, consulted only for a vulnerable call no direct source reaches. Such a finding is review level: labelled, filterable, never confirmed. Applies to the next analysis.">
+          <input
+            type="checkbox"
+            checked={project.storageSources !== false}
+            disabled={off}
+            onChange={(e) => save(() => setDeployment(project.id, { storageSources: e.target.checked }))}
+          />
+          <span>Stored data as a source (review level)</span>
+        </label>
+      </div>
+      {err && <p className="error scope-error">{err}</p>}
+    </ScopeCard>
   );
 }

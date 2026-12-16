@@ -325,6 +325,7 @@ export function staticLoadNotReachableReport(
   projectPath: string,
   specs: VulnerableFunctionSpec[],
   installedVersions: string[],
+  boundedNote?: string,
 ): ReachabilityReport {
   const advisories = specs.map((s) => ({ advisoryId: s.advisoryId, aliases: s.aliases ?? [] }));
   const report = packageNotReachableReport(
@@ -332,7 +333,7 @@ export function staticLoadNotReachableReport(
     projectPath,
     advisories,
     installedVersions,
-    notLoadedByClosureReason(pkg),
+    notLoadedByClosureReason(pkg, boundedNote),
   );
   // The same proof the engine names when IT decides the package (`provedBy`): the
   // fast path is that proof taken early, so its findings say so too.

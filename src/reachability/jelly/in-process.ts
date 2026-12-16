@@ -55,7 +55,7 @@ import { saveReachable } from '@cs-au-dk/jelly/lib/output/reachablefile.js';
 import { VulnerabilityDetector } from '@cs-au-dk/jelly/lib/patternmatching/vulnerabilitydetector.js';
 import { getGlobs, getProperties } from '@cs-au-dk/jelly/lib/patternmatching/patternloader.js';
 import { logger } from '../../util/logger.js';
-import { parseDiagnostics, parseDynamicLoadSites, type RunJellyOptions } from './adapter.js';
+import { hasResolutions, parseDiagnostics, parseDynamicLoadSites, type RunJellyOptions } from './adapter.js';
 import { jellyBasedir, rebaseCallGraph } from './basedir.js';
 import type { JellyCallGraph, JellyMatches, JellyReachable, JellyRunResult } from './types.js';
 
@@ -147,6 +147,14 @@ export async function runJellyInProcess(optsIn: RunJellyOptions): Promise<FusedJ
   }) as typeof process.stdout.write;
 
   const workdir = await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-fused-'));
+  // Same map the subprocess path passes as `--resolution-map`. `options` is a
+  // process-wide singleton, so it is always set — to nothing when there is none.
+  (options as { resolutionMap?: string }).resolutionMap = undefined;
+  if (hasResolutions(opts.resolutionMap)) {
+    const mapPath = path.join(workdir, 'resolution-map.json');
+    await fs.writeFile(mapPath, JSON.stringify(opts.resolutionMap), 'utf8');
+    (options as { resolutionMap?: string }).resolutionMap = mapPath;
+  }
   try {
     await analyzeFiles(opts.entryFiles, solver as never);
 

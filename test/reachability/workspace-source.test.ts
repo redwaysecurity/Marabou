@@ -171,3 +171,22 @@ describe('unbuilt workspace packages — source fallback', () => {
     expect(files.some((f) => f.includes(`${path.sep}thirdparty${path.sep}src`))).toBe(false);
   });
 });
+
+describe('unbuilt workspace packages: a deep import of the build output', () => {
+  it('maps `pkg/dist/esm/<path>` onto `src/<path>`, even beside a stale .d.ts', async () => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-ws-deep-')));
+    await write(path.join(dir, 'src', 'schema', 'v2', 'types.gen.ts'), 'export const x = 1;\n');
+    await write(path.join(dir, 'src', 'schema', 'v0', 'index.ts'), 'export const y = 1;\n');
+    await write(path.join(dir, 'dist', 'esm', 'schema', 'v2', 'types.gen.d.ts'), 'export declare const x: number;\n');
+    expect(await findWorkspaceSourceFiles(dir, 'dist/esm/schema/v2/types.gen')).toEqual([
+      path.join(dir, 'src', 'schema', 'v2', 'types.gen.ts'),
+    ]);
+    // A directory import resolves to its index.
+    expect(await findWorkspaceSourceFiles(dir, 'dist/esm/schema/v0')).toEqual([
+      path.join(dir, 'src', 'schema', 'v0', 'index.ts'),
+    ]);
+    // A nested declared entry: `dist/esm/index.mjs` is `src/index`.
+    await write(path.join(dir, 'src', 'index.ts'), 'export {};\n');
+    expect(await findWorkspaceSourceFiles(dir, '', ['dist/esm/index.mjs'])).toEqual([path.join(dir, 'src', 'index.ts')]);
+  });
+});

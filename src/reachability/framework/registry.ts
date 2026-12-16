@@ -187,6 +187,16 @@ export type InvocationTrigger =
    */
   | { kind: 'use-server-export' }
   /**
+   * A function exported, under one of `exports` (`default` = the default
+   * export), from a file Next.js runs by NAME: the request interceptor
+   * (`middleware.*`, `proxy.*` in Next 16) or the startup hooks
+   * (`instrumentation.*`). Nothing in the app imports such a file or calls the
+   * function — the Next server does, for every matching request or once at
+   * start. The file is recognised by the shared matcher
+   * (`entrypoints/next-root-files.ts`) and must be a detected ENTRY.
+   */
+  | { kind: 'next-root-file-export'; file: 'middleware' | 'instrumentation'; exports: string[] }
+  /**
    * A callback prop handed to a component defined in the ANALYZED SOURCE, which
    * that component provably invokes. Unlike every other trigger this one is not
    * keyed by a framework's API at all — it is discovered structurally, by
@@ -221,7 +231,24 @@ export type InvocationTrigger =
       argIndex: number;
       resolve: 'handler' | 'component';
       lazy?: true;
-    };
+    }
+  /**
+   * A worker started from a script the source names: `new Worker(new URL('./w.js',
+   * import.meta.url))`, the same with `SharedWorker`, or a blob-URL wrapper class
+   * constructed with such a URL (`worker-wrappers.ts`). The browser runs that
+   * script's top level; no JavaScript call leads there. Found by
+   * `framework/worker-edges.ts`, keyed by the constructor, never by a name the
+   * app chose: a wrapper is a class the load closure checked at every use.
+   */
+  | { kind: 'worker-start' }
+  /**
+   * `self.onmessage = fn` (also `globalThis.` and the bare global) at the top
+   * level of a script that is STARTED as a worker: the browser calls `fn` for
+   * each message posted to the worker. Only in a file a `worker-start` site, a
+   * worker URL, a copy rule or a served directory names — in a page the same
+   * assignment is a window message handler, a different contract.
+   */
+  | { kind: 'worker-message-handler' };
 
 /**
  * The DATA facet of a framework contract: what the callback is handed.
@@ -333,10 +360,16 @@ export function frameworkTechniqueId(model: FrameworkInvocation): string {
       return `${base}:entry-default-export`;
     case 'use-server-export':
       return `${base}:use-server-export`;
+    case 'next-root-file-export':
+      return `${base}:next-root-file-export:${t.file}`;
     case 'component-prop':
       return `${base}:component-prop`;
     case 'import-call':
       return `${base}:import-call:${t.specifiers.join('|')}#${t.exports.join('|')}@${t.argIndex}`;
+    case 'worker-start':
+      return `${base}:worker-start`;
+    case 'worker-message-handler':
+      return `${base}:worker-message-handler`;
   }
 }
 
@@ -675,6 +708,29 @@ export const REACT_NATIVE_INVOCATIONS: FrameworkInvocation[] = [
       'file as Server Functions that can be used anywhere, including imported in client code." ' +
       'nextjs.org/docs/app/getting-started/updating-data: a Server Function is invoked through a POST ' +
       'request to the route it is used on.',
+  },
+  {
+    trigger: { kind: 'next-root-file-export', file: 'middleware', exports: ['middleware', 'proxy', 'default'] },
+    framework: 'next',
+    label: 'Next.js calls the exported middleware / proxy function for each matching request',
+    requires: ['next'],
+    guarantee:
+      'nextjs.org/docs/app/api-reference/file-conventions/proxy: "The proxy.js|ts file is used to write ' +
+      'Proxy and run code on the server before a request is completed … The file must export a single ' +
+      'function, either as a default export or named proxy." The same page: "The middleware file ' +
+      'convention is deprecated and has been renamed to proxy" — before Next 16 the file is ' +
+      'middleware.js|ts and the export is named middleware.',
+  },
+  {
+    trigger: { kind: 'next-root-file-export', file: 'instrumentation', exports: ['register', 'onRequestError', 'onRouterTransitionStart'] },
+    framework: 'next',
+    label: 'Next.js calls the exported instrumentation hook',
+    requires: ['next'],
+    guarantee:
+      'nextjs.org/docs/app/api-reference/file-conventions/instrumentation: "The file exports a register ' +
+      'function that is called once when a new Next.js server instance is initiated", and "You can ' +
+      'optionally export an onRequestError function to track server errors". ' +
+      'instrumentation-client: "onRouterTransitionStart … is called when navigation begins".',
   },
   {
     trigger: { kind: 'entry-default-export' },
@@ -1445,6 +1501,31 @@ export const LAZY_AND_RENDER_INVOCATIONS: FrameworkInvocation[] = [
 ];
 
 /** Every framework model currently registered. */
+/**
+ * Web Workers — the browser starts the script and delivers its messages.
+ * Structural, not name-based: see the two trigger kinds.
+ */
+export const WEB_WORKER_INVOCATIONS: FrameworkInvocation[] = [
+  {
+    trigger: { kind: 'worker-start' },
+    framework: 'web-workers',
+    label: 'the browser runs the worker script',
+    guarantee:
+      'The Worker(scriptURL) constructor fetches the script at scriptURL and runs it as the top level of a new ' +
+      'worker global scope; SharedWorker does the same for the first connection. ' +
+      'html.spec.whatwg.org/multipage/workers.html#dom-worker',
+  },
+  {
+    trigger: { kind: 'worker-message-handler' },
+    framework: 'web-workers',
+    label: 'the browser delivers a posted message to the worker',
+    guarantee:
+      'worker.postMessage(message) queues a message event on the worker global scope, and the onmessage event ' +
+      'handler IDL attribute of DedicatedWorkerGlobalScope is invoked for it. ' +
+      'html.spec.whatwg.org/multipage/workers.html#handler-dedicatedworkerglobalscope-onmessage',
+  },
+];
+
 export const FRAMEWORK_INVOCATIONS: FrameworkInvocation[] = [
   LOCAL_COMPONENT_PROP_INVOCATION,
   ...RN_PLATFORM_CONTRACTS,
@@ -1459,6 +1540,7 @@ export const FRAMEWORK_INVOCATIONS: FrameworkInvocation[] = [
   ...TRPC_INVOCATIONS,
   ...RADIX_INVOCATIONS,
   ...LAZY_AND_RENDER_INVOCATIONS,
+  ...WEB_WORKER_INVOCATIONS,
 ];
 
 /**
@@ -1523,6 +1605,10 @@ export function jsxModelAppliesTo(
 /** `'use server'` module exports (Server Functions the framework invokes). */
 export const USE_SERVER_EXPORT_INVOCATIONS: FrameworkInvocation[] =
   FRAMEWORK_INVOCATIONS.filter((m) => m.trigger.kind === 'use-server-export');
+
+/** Exports of the files Next.js runs by name (middleware / proxy, instrumentation). */
+export const NEXT_ROOT_FILE_EXPORT_INVOCATIONS: FrameworkInvocation[] =
+  FRAMEWORK_INVOCATIONS.filter((m) => m.trigger.kind === 'next-root-file-export');
 
 /** Entry-file default-export triggers (the app root component). */
 export const ENTRY_DEFAULT_EXPORT_INVOCATIONS: FrameworkInvocation[] =

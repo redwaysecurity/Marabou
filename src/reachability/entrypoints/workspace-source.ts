@@ -161,16 +161,35 @@ export async function findWorkspaceSourceFiles(
     if (norm && !stems.includes(norm)) stems.push(norm);
   };
 
+  /** `dist/esm/util/index` → `util/index`: drop the whole leading run of build
+   *  directories (a build nests them — `dist/esm`, `lib/cjs`), keeping at least
+   *  the last segment. */
+  const stripBuildDirs = (rel: string): string | undefined => {
+    const segs = rel.split('/').filter(Boolean);
+    let i = 0;
+    while (i < segs.length - 1 && BUILD_DIRS.has(segs[i]!)) i++;
+    return i > 0 ? segs.slice(i).join('/') : undefined;
+  };
+
   if (subpath) {
-    // `@acme/foo/client` → the source of THAT subpath, nothing else.
+    // `@acme/foo/client` → the source of THAT subpath, nothing else. A DEEP import
+    // of the build output (`@acme/foo/dist/esm/schema/types`) names a file the
+    // build would have produced from `src/schema/types`, so the build-directory
+    // prefix is stripped exactly as it is for a declared entry below.
+    const rel = subpath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const stripped = stripBuildDirs(rel);
+    if (stripped) addStem(stripped);
     addStem(subpath);
   } else {
     for (const entry of declaredEntries) {
-      // `dist/index.js` → `index`; `dist/esm/index.mjs` → `esm/index`. The
-      // extension goes because the source has a different one by definition.
+      // `dist/index.js` → `index`; `dist/esm/index.mjs` → `index`, then
+      // `esm/index`. The extension goes because the source has a different one by
+      // definition.
       const rel = entry.replace(/\\/g, '/').replace(/^\.\//, '');
       const withoutExt = rel.replace(/\.[cm]?[jt]sx?$/, '');
       const segs = withoutExt.split('/').filter(Boolean);
+      const stripped = stripBuildDirs(withoutExt);
+      if (stripped) addStem(stripped);
       if (segs.length > 1 && BUILD_DIRS.has(segs[0]!)) addStem(segs.slice(1).join('/'));
       addStem(withoutExt);
     }

@@ -124,7 +124,7 @@ pinned in `package.json` as `"@cs-au-dk/jelly": "file:vendor/jelly"`. A plain
 npm package is deliberately NOT used.
 
 The fork's delta against upstream 0.13.0 is 15 numbered changes.
-Three of them are described here; `CLAUDE.md` lists all six that Marabou relies on
+Four of them are described here; `CLAUDE.md` lists all seven that Marabou relies on
 (these three plus pattern-matcher cache scoping, approx scope containment and approx
 child-death handling):
 
@@ -145,6 +145,11 @@ child-death handling):
    mistake (handing a TAPIR *pattern* file, which belongs to `-p/--patterns`, to
    `-v`). Marabou always generates this file itself, so this is insurance for
    manual runs against the vendored binary.
+4. **`--resolution-map <file>`** — Jelly resolves a request the way Node (or the
+   TypeScript compiler) does and follows only literal `import`/`require`. A built
+   application resolves more. Marabou's load closure computes those resolutions and
+   the fork adds them to its own, so the call graph and the load closure agree on
+   which files a request reaches.
 
 **`.npmrc` sets `install-links=true`, and that matters.** Without it npm symlinks
 the fork, and a symlinked package resolves its own dependency graph — which
@@ -183,6 +188,7 @@ outputs (`jelly/adapter.ts`). The flags it actually passes:
 | `--approx-module-timeout <s>` | Per-**module** (file) watchdog inside that pass; abandons one wedged file and moves on. Only passed when Marabou is given a value — otherwise Jelly's own 120 s applies. `0` disables it. |
 | `--timeout <sec>` / `--max-indirections <n>` | Bound analysis time / the points-to fixpoint; partial graphs are still emitted, and the run is marked *reduced* (`--max-indirections` always; `--timeout` when it actually cuts the run short). |
 | `--warnings-unsupported` | Log each unsupported feature with its location — this is what lets Marabou isolate the dynamic **module loads** that gate `not-reachable` from benign dynamic property access. |
+| `--resolution-map <file>` | Module resolutions computed by Marabou's load closure (fork-only): aliases, extra `exports`/`imports` conditions, the source of an unbuilt workspace member, and the files a pattern `import()` can name. Added to Jelly's own resolution, never replacing it. Passed when the map is not empty; off with `--no-closure-alignment`. |
 | `--dataflow-json <file>` | Serialize the solved value flow (fork-only). Passed when the taint pass will read the artifact instead of solving its own fixpoint. |
 | `--obj-spread` | Model `{...obj}` in object literals. Jelly defaults it OFF, and without it the spread source's properties never reach the new object (it logs `SpreadElement in ObjectExpression` instead) — a gap the data-flow pass can only bridge coarsely. **On for every scan.** |
 | `--proto` | Model assignment to `__proto__` as a prototype-chain operation rather than hiding it behind Jelly's internal `%[[Prototype]]`. Many curated advisories are prototype-pollution gadgets. **On for every scan.** |

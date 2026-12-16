@@ -25,7 +25,7 @@ export async function workerEntryFiles(appFiles: string[]): Promise<string[]> {
     } catch {
       continue;
     }
-    if (!/Worker\s*\(|serviceWorker|addModule\s*\(/.test(code)) continue; // cheap pre-filter
+    if (!/Worker\s*\(|serviceWorker|addModule\s*\(|new\s+URL\s*\(/.test(code)) continue; // cheap pre-filter
     for (const spec of extractImports(code).workers ?? []) {
       const base = path.resolve(path.dirname(file), spec);
       const hit = EXTS.map((e) => base + e).find((c) => known.has(c));

@@ -336,13 +336,16 @@ compiled file holds hundreds of `createElement`s).
 ## Frameworks modelled
 
 The `framework:` tags in `registry.ts` are the source of truth — grep it rather
-than trusting a list here. Currently **90 contracts across 19 `framework`
+than trusting a list here. Currently **94 contracts across 20 `framework`
 identifiers**, of which 10 are `RN_PLATFORM_CONTRACTS` and 15 also carry a
 `source` facet (the taint taxonomy derives from those, so one construct is
 declared once). By trigger kind: 45 `jsx-attr`, 26 `call-arg-prop`, 12
-`call-arg`, 4 `import-call`, 1 `component-prop`, 1 `entry-default-export`. Two of
-the 19 ids are not third-party frameworks — `entry-module` and the
-framework-less `app-component` — so 17 named libraries are modelled. These
+`call-arg`, 4 `import-call`, 2 `next-root-file-export` (the function a `middleware.*` / `proxy.*` file
+exports, and the `instrumentation.*` hooks: called by the Next server, only in a file entry detection
+found through `entrypoints/next-root-files.ts`), 1 `use-server-export`, 1 `component-prop`, 1
+`entry-default-export`, 1 `worker-start`, 1 `worker-message-handler`. Three of the 20 ids are not
+third-party frameworks — `entry-module`, the framework-less `app-component` and
+the browser's own `web-workers` — so 17 named libraries are modelled. These
 counts are asserted against the registry by
 `test/reachability/documented-counts.test.ts`, which fails when a doc falls
 behind. The list: `react-native` (by far the most contracts), `radix-ui`,
@@ -351,6 +354,15 @@ behind. The list: `react-native` (by far the most contracts), `radix-ui`,
 `react-hook-form`, `react-dom`, `react` (createElement, the JSX runtime,
 `lazy`), `next` (`next/dynamic`), `expo`, `entry-module`, `apollo`, and the
 framework-less `app-component` (the `component-prop` proof).
+
+**Web workers are not in `invocations.ts`.** The two `web-workers` models (`worker-start`,
+`worker-message-handler`) are emitted by `worker-edges.ts`: a `new Worker(new URL(literal,
+import.meta.url))` — or the same on a blob-URL wrapper class the LOAD CLOSURE accepted
+(`alignment.wrappers`: every use passes such a literal) — gets an edge to the worker file's module
+scope, and `self.onmessage = fn` gets one to `fn`, but only in a file that is started as a script
+(a worker-start target or a closure root). A wrapper that failed the closure's check gets no edge.
+The data side is the existing `worker message event` source; a `postMessage(arg)` → `event.data`
+bridge is not modelled.
 
 Worth knowing per framework:
 

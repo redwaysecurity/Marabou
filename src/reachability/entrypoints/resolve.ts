@@ -208,6 +208,31 @@ function extendsCandidates(fromDir: string, ext: string): string[] {
   return /\.json$/.test(ext) ? [nm] : [nm + '.json', path.join(nm, 'tsconfig.json'), nm];
 }
 
+/**
+ * The parsed tsconfig at `file` followed by every config its `extends` chain
+ * reaches (a string or, since TS 5, an array). Best-effort: a missing or
+ * unparseable link is skipped.
+ */
+export async function tsconfigChain(file: string, seen = new Set<string>()): Promise<{ file: string; config: any }[]> {
+  const abs = path.resolve(file);
+  if (seen.has(abs)) return [];
+  seen.add(abs);
+  const config = await readJsonc(abs);
+  if (!config) return [];
+  const out = [{ file: abs, config }];
+  const parents = typeof config.extends === 'string' ? [config.extends] : Array.isArray(config.extends) ? config.extends : [];
+  for (const ext of parents) {
+    if (typeof ext !== 'string') continue;
+    for (const cand of extendsCandidates(path.dirname(abs), ext)) {
+      if (await isFile(cand)) {
+        out.push(...(await tsconfigChain(cand, seen)));
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 interface TsAlias {
   baseUrl?: string;
   roots: string[];

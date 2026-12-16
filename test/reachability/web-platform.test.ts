@@ -86,6 +86,23 @@ describe('Next.js route discovery', () => {
   });
 });
 
+describe('Next.js root files that run without being imported', () => {
+  // Next resolves these by NAME at the project root or in src/: the request
+  // interceptor (middleware, renamed proxy in Next 16) and the startup hook.
+  for (const name of ['proxy.ts', 'middleware.mjs', 'middleware.tsx', 'src/proxy.js', 'instrumentation.ts', 'src/instrumentation.ts', 'instrumentation-client.ts']) {
+    it(`${name} is an entry`, async () => {
+      const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-nextroot-')));
+      tmpRoots.push(dir);
+      await fs.mkdir(path.join(dir, 'app'), { recursive: true });
+      await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+      await fs.writeFile(path.join(dir, 'app', 'page.tsx'), 'export default function P() { return null; }\n');
+      await fs.writeFile(path.join(dir, name), 'export function proxy() {}\n');
+      const routes = (await enumerateNextRoutes(dir)).map((r) => path.relative(dir, r));
+      expect(routes).toContain(path.normalize(name));
+    });
+  }
+});
+
 describe('Remix route discovery', () => {
   it('detects the remix framework', async () => {
     expect(await detectWebFramework(remixFixture)).toBe('remix');

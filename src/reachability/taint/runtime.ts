@@ -1,4 +1,6 @@
 import { fromReportPath } from '../../util/report-paths.js';
+import { nextRootFileKind } from '../entrypoints/next-root-files.js';
+import { detectWebFramework, type WebFramework } from '../entrypoints/web-routes.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
@@ -41,13 +43,26 @@ const ROUTE_EXPORTS = new Set([
   'load', 'actions',
 ]);
 
-/** Server-only file conventions (Next.js/Remix/SvelteKit/Nuxt). */
-function fileDefaultRuntime(absFile: string, code: string): Runtime {
-  const p = absFile.replace(/\\/g, '/');
-  const base = p.split('/').pop() ?? '';
-  if (p.includes('/pages/api/') || p.includes('/server/')) return 'server'; // Next api / Nuxt
-  if (/^route\.(t|j)sx?$/.test(base)) return 'server'; // app-router route handler
-  if (/^middleware\.(t|j)sx?$/.test(base)) return 'server';
+/**
+ * A file's runtime by convention. Read from the PROJECT-RELATIVE path — never
+ * the absolute one, where a checkout under `…/server/…` would make every file
+ * server code and drop each client flow — and only for the framework that HAS
+ * the convention: a `server/` folder means something to Nuxt and SvelteKit, a
+ * `route.ts` under `app/` to Next.js (a Remix folder route `routes/x/route.tsx`
+ * exports a client component), `pages/api/` to Next.js. Names no framework
+ * shares (`+server`, `*.server.*`, `entry.server|client`) and the leading
+ * directive decide anywhere. Undecided is `unknown`, which pairs with any source.
+ */
+function fileDefaultRuntime(rel: string, code: string, framework: WebFramework | undefined): Runtime {
+  const base = rel.split('/').pop() ?? '';
+  if (framework === 'next') {
+    if (/^(?:src\/)?pages\/api\//.test(rel)) return 'server';
+    if (/^(?:src\/)?app\/(?:.*\/)?route\.(?:[cm]?[jt]s)$/.test(rel)) return 'server'; // app-router route handler
+    if (nextRootFileKind(rel) !== undefined) return 'server'; // middleware / proxy / instrumentation
+  }
+  if (framework === 'nuxt' && /(^|\/)server\//.test(rel)) return 'server';
+  if (framework === 'sveltekit' && /(^|\/)lib\/server\//.test(rel)) return 'server';
+  if (framework === 'remix' && /(^|\/)\.server\//.test(rel)) return 'server';
   if (/(^\+server|\.server)\.(t|j)sx?$/.test(base)) return 'server'; // SvelteKit +server / *.server
   if (/^entry\.server\./.test(base)) return 'server';
   if (/^entry\.client\./.test(base)) return 'client';
@@ -146,6 +161,8 @@ export async function classifySinkRuntimes(
     if (!list) byFile.set(abs, (list = []));
     list.push({ idx, line: s.line });
   });
+  /** The project's framework: read at most once per call, and only when a file is not cached. */
+  let framework: Promise<WebFramework | undefined> | undefined;
   for (const [abs, items] of byFile) {
     // Run-scoped cache: the same sink file is classified once per advisory, but its
     // regions never change within a run — parse+collect once and reuse.
@@ -154,7 +171,8 @@ export async function classifySinkRuntimes(
       const code = await fs.readFile(abs, 'utf8').catch(() => null);
       if (code === null) fr = null;
       else {
-        const fd = fileDefaultRuntime(abs, code);
+        const rel = path.relative(projectPath, abs).split(path.sep).join('/');
+        const fd = fileDefaultRuntime(rel, code, await (framework ??= detectWebFramework(projectPath).catch(() => undefined)));
         fr = { fileDefault: fd, regions: collectRegions(code, fd) };
       }
       cache?.set(abs, fr);

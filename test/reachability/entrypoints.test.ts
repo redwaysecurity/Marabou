@@ -126,3 +126,63 @@ describe('detectEntryPoints — other registration APIs', () => {
     expect(eps.map((e) => path.basename(e))).toEqual(['main.ts']);
   });
 });
+
+describe('detectEntryPoints — a mount call is found through the BINDING of the module, not the usual spelling (audit item 6)', () => {
+  let tmp: string;
+  beforeEach(async () => {
+    tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-ep6-')));
+  });
+  afterEach(async () => {
+    await fs.rm(tmp, { recursive: true, force: true });
+  });
+  const write = async (files: Record<string, string>): Promise<void> => {
+    for (const [rel, content] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(tmp, rel)), { recursive: true });
+      await fs.writeFile(path.join(tmp, rel), content);
+    }
+  };
+  const detect = async (platform: 'web' | 'react-native') => (await detectEntryPoints(tmp, { platform })).map((f) => path.relative(tmp, f)).sort();
+  // A second file that mounts in the usual spelling: without it the conventional fallbacks would rescue the app.
+  const WIDGET = "import { createRoot } from 'react-dom/client';\ncreateRoot(document.getElementById('w')).render(null);\n";
+  const PKG = JSON.stringify({ dependencies: { react: '18.0.0', 'react-dom': '18.0.0' } });
+
+  it('web: a named import, a renamed default, a require and Preact are mounts', async () => {
+    const forms: Record<string, string> = {
+      'a named import': "import { render } from 'react-dom';\nrender(null, document.body);\n",
+      'an aliased named import': "import { hydrate as boot } from 'react-dom';\nboot(null, document.body);\n",
+      'a default import under another name': "import ReactDom from 'react-dom';\nReactDom.render(null, document.body);\n",
+      'a namespace import': "import * as Dom from 'react-dom/client';\nDom['createRoot'](document.body).render(null);\n",
+      'a destructured require': "const { render: mount } = require('react-dom');\nmount(null, document.body);\n",
+      'Preact': "import { render, h } from 'preact';\nrender(h('div'), document.body);\n",
+    };
+    for (const [name, code] of Object.entries(forms)) {
+      await write({ 'package.json': PKG, 'app/boot.js': code, 'widgets/w.js': WIDGET });
+      expect(await detect('web'), name).toEqual(['app/boot.js', 'widgets/w.js']);
+    }
+  });
+
+  it('web: a function that merely shares the name, or a binding that is never called, is not a mount', async () => {
+    await write({
+      'package.json': PKG,
+      'widgets/w.js': WIDGET,
+      'app/chart.js': "import { render } from './canvas';\nrender(null);\n",
+      'app/portal.js': "import { createPortal } from 'react-dom';\nexport const p = (n) => createPortal(n, document.body);\n",
+      'app/types.ts': "import type { render } from 'react-dom';\nexport type R = typeof render;\n",
+    });
+    expect(await detect('web')).toEqual(['widgets/w.js']);
+  });
+
+  it('react-native: AppRegistry under another name, destructured, or through the namespace', async () => {
+    const forms: Record<string, string> = {
+      'an aliased import': "import { AppRegistry as Registry } from 'react-native';\nRegistry.registerComponent('a', () => null);\n",
+      'a destructured method': "import { AppRegistry } from 'react-native';\nconst { registerComponent } = AppRegistry;\nregisterComponent('a', () => null);\n",
+      'the namespace': "import * as RN from 'react-native';\nRN.AppRegistry.registerComponent('a', () => null);\n",
+      'Expo under another name': "import { registerRootComponent as boot } from 'expo';\nboot(() => null);\n",
+    };
+    const TASK = "import { AppRegistry } from 'react-native';\nAppRegistry.registerHeadlessTask('t', () => async () => {});\n";
+    for (const [name, code] of Object.entries(forms)) {
+      await write({ 'package.json': '{}', 'src/boot.js': code, 'src/task.js': TASK });
+      expect(await detect('react-native'), name).toEqual(['src/boot.js', 'src/task.js']);
+    }
+  });
+});

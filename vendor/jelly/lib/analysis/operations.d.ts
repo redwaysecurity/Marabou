@@ -16,6 +16,12 @@ export declare class Operations {
     readonly exportsObjectToken: NativeObjectToken;
     constructor(moduleInfo: ModuleInfo, solver: Solver, moduleSpecialNatives: SpecialNativeObjects);
     expVar(exp: Expression | JSXIdentifier | JSXMemberExpression | JSXNamespacedName, path: NodePath): ConstraintVar | undefined;
+    mappedModules(key: {
+        spec: string;
+    } | {
+        site: Node;
+    }): Array<ModuleInfo>;
+    private loadMapped;
     private getRequireHints;
     callComponent(path: NodePath<JSXElement>): void;
     callFunction(path: CallNodePath): void;

@@ -13,6 +13,9 @@ const accesspaths_1 = require("./accesspaths");
 const infos_1 = require("./infos");
 const logger_1 = __importDefault(require("../misc/logger"));
 const options_1 = require("../options");
+const resolutionmap_1 = require("../misc/resolutionmap");
+const fs_1 = require("fs");
+const path_1 = require("path");
 const util_1 = require("../misc/util");
 const assert_1 = __importDefault(require("assert"));
 const ecmascript_1 = require("../natives/ecmascript");
@@ -44,6 +47,49 @@ class Operations {
             this.solver.addAccessPath(accesspaths_1.UnknownAccessPath.instance, v);
         }
         return v;
+    }
+    mappedModules(key) {
+        const map = (0, resolutionmap_1.getResolutionMap)();
+        if (!map)
+            return [];
+        const file = this.moduleInfo.getPath();
+        let targets;
+        if ("spec" in key)
+            targets = map.imports?.[file]?.[key.spec];
+        else {
+            const start = key.site.loc?.start;
+            targets = start ? map.sites?.[file]?.[`${start.line}:${start.column}`] : undefined;
+        }
+        if (!targets)
+            return [];
+        const res = [];
+        for (const t of targets) {
+            if (!t.startsWith(options_1.options.basedir) || t.endsWith(".d.ts") ||
+                ![".js", ".jsx", ".es", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"].includes((0, path_1.extname)(t)) || !(0, fs_1.existsSync)(t))
+                continue;
+            const m = this.a.reachedFile(t, false, this.moduleInfo, false);
+            if (!res.includes(m))
+                res.push(m);
+        }
+        return res;
+    }
+    loadMapped(key, resultVar, path, except) {
+        const f = this.solver.fragmentState;
+        const reexport = (0, types_1.isExportDeclaration)(path.node);
+        for (const m of this.mappedModules(key)) {
+            if (m === except)
+                continue;
+            if (m.isIncluded) {
+                const fp = (0, asthelpers_1.getEnclosingFunction)(path)?.node;
+                const from = fp ? this.a.functionInfos.get(fp) : this.moduleInfo;
+                f.registerRequireEdge(from, m);
+                if (!reexport)
+                    this.solver.addSubsetConstraint(this.solver.varProducer.objPropVar(this.a.canonicalizeToken(new tokens_1.NativeObjectToken("module", m)), "exports"), resultVar);
+            }
+            else
+                this.solver.addAccessPath(accesspaths_1.IgnoredAccessPath.instance, resultVar, path.node, this.a.getEnclosingFunctionOrModule(path));
+            f.registerRequireCall(path.node, this.a.getEnclosingFunctionOrModule(path), m);
+        }
     }
     getRequireHints(pars) {
         return this.a.patching?.getRequireHints(pars.node.loc.module?.toString(), (0, util_1.locationToString)(pars.node.loc, false, true));
@@ -105,6 +151,7 @@ class Operations {
                 f.warnUnsupported(path.node, `Unhandled 'import'${this.a.patching ? " (no hints found)" : ""}`);
             for (const str of ss)
                 this.loadModule("module", str, v, path);
+            this.loadMapped({ site: path.node }, v, path);
             const promise = this.newPromiseToken(path.node);
             this.solver.addTokenConstraint(promise, this.expVar(path.node, path));
             this.solver.addSubsetConstraint(v, this.solver.varProducer.objPropVar(promise, ecmascript_1.PROMISE_FULFILLED_VALUES));
@@ -119,6 +166,7 @@ class Operations {
                 f.warnUnsupported(path.node, `Unhandled 'require'${this.a.patching ? " (no hints found)" : ""}`);
             for (const str of ss)
                 this.loadModule("commonjs", str, resultVar, path);
+            this.loadMapped({ site: path.node }, resultVar, path);
             return;
         }
         const argVars = args.map(arg => {
@@ -479,6 +527,7 @@ class Operations {
                 }
                 f.registerRequireCall(path.node, this.a.getEnclosingFunctionOrModule(path), m);
             }
+            this.loadMapped({ spec: str }, resultVar, path, m);
         }
         return m;
     }

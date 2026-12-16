@@ -1,3 +1,5 @@
+import { loadBundlerAliases } from './bundler-aliases.js';
+import { parseModule, traverse } from '../analysis/import-extract.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { MarabouError } from '../../core/index.js';
@@ -66,6 +68,105 @@ const WEB_ENTRY_RE =
 const VUE_ENTRY_RE = /\bcreateApp\s*\(|new\s+Vue\s*\(/;
 /** Svelte SPA mount: `mount(App, {...})` (v5) / `new App({ target })` (v4). */
 const SVELTE_ENTRY_RE = /\bmount\s*\(|new\s+[A-Z]\w*\s*\(\s*\{/;
+
+/**
+ * The same mount, found through the BINDING of the module instead of its usual
+ * spelling: `import { render } from 'react-dom'; render(…)`, a default import
+ * under another name (`ReactDom.render`), a destructured `require`, Preact's
+ * `render`; `AppRegistry` under an alias, destructured, or reached through the
+ * namespace; Expo's `registerRootComponent` renamed. The regexes above know one
+ * spelling each, and when ANOTHER file matched them (a widget, a headless task)
+ * the app was rooted at that file alone — the real entry's packages could then
+ * be proved "never loaded". Only files that name one of these modules are
+ * parsed. Shadowing is not tracked: an extra root only adds reachable code.
+ */
+const MOUNT_MODULES: Record<'react' | 'react-native', { modules: Set<string>; calls: (name: string) => boolean; holders: Set<string>; mention: RegExp }> = {
+  react: {
+    modules: new Set(['react-dom', 'react-dom/client', 'react-dom/profiling', 'preact', 'preact/compat', 'preact/compat/client']),
+    calls: (name) => name === 'render' || name === 'hydrate' || name === 'createRoot' || name === 'hydrateRoot',
+    holders: new Set(),
+    mention: /['"](?:react-dom|preact)(?:\/[\w/-]+)?['"]/,
+  },
+  'react-native': {
+    modules: new Set(['react-native', 'expo']),
+    calls: (name) => name === 'registerRootComponent',
+    // An object of the module whose `register*` methods are the registrations.
+    holders: new Set(['AppRegistry']),
+    mention: /\bAppRegistry\b|\bregisterRootComponent\b/,
+  },
+};
+
+function mountsThroughBinding(code: string, kind: 'react' | 'react-native'): boolean {
+  const m = MOUNT_MODULES[kind];
+  if (!m.mention.test(code)) return false;
+  const ast = parseModule(code);
+  if (ast === null) return false;
+  const fns = new Set<string>(); // local names of mount functions
+  const holders = new Set<string>(); // local names of AppRegistry
+  const namespaces = new Set<string>(); // local names of the module itself
+  const bindPattern = (id: any): void => {
+    if (id?.type === 'Identifier') return void namespaces.add(id.name);
+    if (id?.type !== 'ObjectPattern') return;
+    for (const q of id.properties) {
+      const key = q.type === 'ObjectProperty' && !q.computed ? (q.key?.name ?? q.key?.value) : undefined;
+      const local = q.value?.type === 'Identifier' ? q.value.name : q.value?.type === 'AssignmentPattern' && q.value.left?.type === 'Identifier' ? q.value.left.name : undefined;
+      if (typeof key !== 'string' || !local) continue;
+      if (m.calls(key)) fns.add(local);
+      else if (m.holders.has(key)) holders.add(local);
+    }
+  };
+  let found = false;
+  const prop = (n: any): string | undefined => (n.computed ? (n.property?.type === 'StringLiteral' ? n.property.value : undefined) : n.property?.name);
+  /** `X` is a holder: a holder binding, or `NS.AppRegistry`. */
+  const isHolder = (n: any): boolean =>
+    (n?.type === 'Identifier' && holders.has(n.name)) ||
+    (n?.type === 'MemberExpression' && n.object?.type === 'Identifier' && namespaces.has(n.object.name) && m.holders.has(prop(n) ?? ''));
+  traverse(ast, {
+    ImportDeclaration(p: any) {
+      const n = p.node;
+      if (!m.modules.has(n.source.value) || n.importKind === 'type' || n.importKind === 'typeof') return;
+      for (const sp of n.specifiers) {
+        if (sp.importKind === 'type' || sp.importKind === 'typeof') continue;
+        if (sp.type !== 'ImportSpecifier') namespaces.add(sp.local.name);
+        else {
+          const imported = sp.imported?.name ?? sp.imported?.value;
+          if (m.calls(imported)) fns.add(sp.local.name);
+          else if (m.holders.has(imported)) holders.add(sp.local.name);
+        }
+      }
+    },
+    VariableDeclarator(p: any) {
+      let init = p.node.init;
+      if (init?.type === 'AwaitExpression') init = init.argument;
+      // `const { registerComponent } = AppRegistry`: the registration, taken off its object.
+      if (isHolder(init) && p.node.id?.type === 'ObjectPattern') {
+        for (const q of p.node.id.properties) {
+          const key = q.type === 'ObjectProperty' && !q.computed ? (q.key?.name ?? q.key?.value) : undefined;
+          if (typeof key === 'string' && key.startsWith('register')) found = true;
+          else if (q.type !== 'ObjectProperty') found = true; // a rest element: any method
+        }
+        return;
+      }
+      const load = init?.type === 'CallExpression' && ((init.callee?.type === 'Identifier' && init.callee.name === 'require') || init.callee?.type === 'Import');
+      if (load && init.arguments[0]?.type === 'StringLiteral' && m.modules.has(init.arguments[0].value)) bindPattern(p.node.id);
+    },
+  });
+  if (fns.size === 0 && holders.size === 0 && namespaces.size === 0) return found;
+  const call = (p: any): void => {
+    const c = p.node.callee;
+    if (c?.type === 'Identifier') {
+      if (fns.has(c.name)) found = true;
+      return;
+    }
+    if (c?.type !== 'MemberExpression' && c?.type !== 'OptionalMemberExpression') return;
+    const name = prop(c);
+    if (name === undefined) return;
+    if (c.object?.type === 'Identifier' && namespaces.has(c.object.name) && m.calls(name)) found = true;
+    else if (isHolder(c.object) && name.startsWith('register')) found = true;
+  };
+  traverse(ast, { CallExpression: call, OptionalCallExpression: call });
+  return found;
+}
 
 /** Per-platform detection config: the entry marker + conventional fallbacks. */
 const PLATFORM_ENTRY: Record<Platform, { re: RegExp; fallbacks: string[]; hint: string }> = {
@@ -155,13 +256,26 @@ export async function detectEntryPoints(
   }
 
   const excludes = new Set([...DEFAULT_EXCLUDES, ...(options.excludeDirs ?? [])]);
+  // The binding reader knows React's and React Native's modules; Vue and Svelte keep their own markers.
+  const binding = re === WEB_ENTRY_RE ? 'react' : re === REGISTER_RE ? 'react-native' : undefined;
   const found: string[] = [];
   await walk(projectPath, excludes, async (file) => {
     if (!SOURCE_EXT.has(path.extname(file))) return;
     const content = await fs.readFile(file, 'utf8').catch(() => '');
-    if (re.test(content)) found.push(file);
+    if (re.test(content) || (binding && mountsThroughBinding(content, binding))) found.push(file);
   });
 
+  // A web build can produce several bundles, and only one of them need mount the
+  // app (`entry: { app, swagger }`): every entry the bundler config declares is a
+  // root too. Read from the config's text, never executed.
+  if (platform === 'web') {
+    const declared = (await loadBundlerAliases(projectPath).catch(() => undefined))?.entries ?? [];
+    const extra = declared.filter((f) => !found.includes(f));
+    if (extra.length > 0) {
+      logger.debug(`Adding ${extra.length} entr(y/ies) the bundler config declares: ${extra.map((f) => path.relative(projectPath, f)).join(', ')}.`);
+      found.push(...extra);
+    }
+  }
   if (found.length > 0) {
     logger.debug(`Detected ${found.length} ${platform} entry point(s).`);
     return found.sort();

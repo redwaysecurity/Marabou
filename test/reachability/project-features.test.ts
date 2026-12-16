@@ -31,6 +31,19 @@ describe('detectProjectFeatures', () => {
     expect(featureGatedOut('server-actions', pf)).toBe(false);
   });
 
+  for (const name of ['proxy.ts', 'middleware.mjs', 'middleware.tsx', 'src/proxy.js', 'middleware.page.ts']) {
+    it(`${name} is the middleware feature (a requiresFeature: middleware advisory stays applicable)`, async () => {
+      await write(name, 'export function proxy() {}');
+      const pf = await detectProjectFeatures(dir);
+      expect(featureGatedOut('middleware', pf)).toBe(false);
+    });
+  }
+
+  it('instrumentation.ts is not middleware', async () => {
+    await write('instrumentation.ts', 'export function register() {}');
+    expect(featureGatedOut('middleware', await detectProjectFeatures(dir))).toBe(true);
+  });
+
   it('a pages-router app with getServerSideProps has ssr but not middleware', async () => {
     await write('pages/index.tsx', 'export async function getServerSideProps(){return {props:{}}}\nexport default function P(){}');
     const pf = await detectProjectFeatures(dir);

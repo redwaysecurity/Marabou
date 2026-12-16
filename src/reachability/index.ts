@@ -16,7 +16,7 @@ import { loadSpecs, loadSpecsFromPath } from './spec/loader.js';
 import { specIsInformational, specPatterns, type ProjectFeature, type VulnerableFunctionSpec } from './spec/schema.js';
 import { specsToJellyVulnFile } from './spec/to-jelly.js';
 import { findWorkspaceRoot } from './entrypoints/workspace-source.js';
-import { withWorkerEntries } from './entrypoints/workers.js';
+import { withWorkerEntries, workerEntryFiles } from './entrypoints/workers.js';
 import { detectEntryPoints, EntryPointError } from './entrypoints/detect.js';
 import type { ExposureSummary, FindingExposure } from './analysis/next-exposure.js';
 import { detectScriptContexts, type FindingContext, type ReportContext, type ScriptExposure } from './scripts/contexts.js';
@@ -54,7 +54,8 @@ import type {
   ValueFlowLayer,
 } from '../core/flow-graph.js';
 import { classifyDynamicLoadSites } from './analysis/dynamic-requires.js';
-import { computeLoadClosure } from './analysis/load-closure.js';
+import { scanWorkerEdges } from './framework/worker-edges.js';
+import { computeLoadClosure, type ClosureAlignment, type LoadClosure } from './analysis/load-closure.js';
 import { apiProbeFor } from './analysis/api-absence.js';
 import type { ApiUsageIndex } from './analysis/api-usage-probe.js';
 import { verdictForSpec, type VerdictContext, chooseTarget } from './analysis/verdict.js';
@@ -149,6 +150,8 @@ export interface ReachabilityOptions {
    * script is an npm-script context, reported beside the verdict and never in it.
    */
   runtimeScripts?: string[];
+  /** Directories a backend serves beyond the build output (`--served-dir`): followed by the load closure. */
+  servedDirs?: string[];
   /**
    * Full mode: descend into ALL dependencies (analyze node_modules). It is the
    * only scope whose `reducedAnalysis` is false, i.e. the only one that lets the
@@ -351,6 +354,19 @@ export interface ReachabilityOptions {
    * analysis result is unchanged, only faster. `loadClosure` is optional: when
    * absent (only entry/closure precomputed) the load-closure proof is recomputed.
    */
+  /**
+   * Hand the call graph and the taint pass the files the load closure found
+   * loaded, resolved the way the closure resolved them (default ON; `false` is the
+   * pre-2026-12-14 behaviour, kept for A/B measurement and `--no-closure-alignment`).
+   * The closure reaches files Jelly cannot: through the app's aliases, through
+   * every condition of an `exports`/`imports` map, in the source of an unbuilt
+   * workspace member, by a pattern `import()`, by a worker URL, a copy rule or a
+   * served directory. With this on they are analysed, the requests that lead to
+   * them resolve, and the scripts a page starts on its own are roots. It only
+   * ADDS files, edges and roots: a path found stays valid, and `not-reachable`
+   * never comes from the call graph.
+   */
+  alignToLoadClosure?: boolean;
   precomputed?: {
     entryPoints: string[];
     analysisEntries: string[];
@@ -358,6 +374,8 @@ export interface ReachabilityOptions {
       bounded: boolean;
       loadedPackages: Set<string>;
       dynamicLoadBlockers?: string[];
+      bundleRuleOff?: string;
+      boundedNote?: string;
       unresolved?: string[];
       unresolvedPackages?: { pkg: string; count: number; expected?: string }[];
       frameworkRuntime?: Set<string>;
@@ -366,6 +384,8 @@ export interface ReachabilityOptions {
       /** The API-usage probe collected for the run's specs (see analysis/api-usage-probe.ts). */
       apiUsage?: ApiUsageIndex;
     };
+    /** The closure's `alignment`, computed once by the orchestrator (see `alignToLoadClosure`). */
+    alignment?: ClosureAlignment;
     platform: Platform;
     /** Lockfile name→versions, computed once by the orchestrator (audit B3). */
     installedVersions?: Map<string, string[]>;
@@ -688,6 +708,8 @@ export async function applyTaintPass(
     contextLines: number;
     taintScope?: 'auto' | 'app-only' | 'include-packages' | 'full';
     taintIncludePackages?: string[];
+    /** The load closure's resolutions, for a taint pass that solves with Jelly itself. */
+    resolutionMap?: { imports: Record<string, Record<string, string[]>>; sites: Record<string, Record<string, string[]>> };
     /** FUSED: pass 1's retained fixpoint, reused instead of a second solve. */
     fusedFragmentState?: unknown;
     /** DATAFLOW: pass 1's serialized value flow, read instead of a second solve. */
@@ -738,6 +760,7 @@ export async function applyTaintPass(
       timeoutSec: taintTimeoutSec,
       ...(opts.taintScope ? { scope: opts.taintScope } : {}),
       ...(opts.taintIncludePackages ? { includePackages: opts.taintIncludePackages } : {}),
+      ...(opts.resolutionMap ? { resolutionMap: opts.resolutionMap } : {}),
       ...(opts.fusedFragmentState ? { fusedFragmentState: opts.fusedFragmentState } : {}),
       ...(opts.dataflowArtifact ? { dataflowArtifact: opts.dataflowArtifact } : {}),
       ...(opts.flowGraph ? { flowGraph: true } : {}),
@@ -1046,6 +1069,37 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       (inPackages > 0 ? ` (${inPackages} inside ${options.appPackages!.join(', ')}).` : '.'),
   );
 
+  // Align the call graph with the load closure (see `alignToLoadClosure`). The
+  // closure is computed from the app's own files, BEFORE they are extended, so its
+  // answer is the one every other path computes.
+  let earlyClosure: LoadClosure | null = null;
+  let alignment: ClosureAlignment | undefined;
+  if (options.alignToLoadClosure !== false) {
+    alignment = options.precomputed?.alignment;
+    if (!alignment && !options.precomputed?.loadClosure && analysisEntries.length > 0) {
+      progress.phase('Walking the load closure (which files load, and how each import resolves)');
+      try {
+        earlyClosure = await computeLoadClosure(analysisEntries, projectPath, { apiProbe: apiProbeFor(idToSpec.values()), platform, hasRuntimeScripts: !!options.runtimeScripts?.length, ...(options.servedDirs?.length ? { servedDirs: options.servedDirs } : {}) });
+        alignment = earlyClosure.alignment;
+      } catch (err) {
+        logger.debug(`Load closure failed before the call graph (${err instanceof Error ? err.message : String(err)}) — no alignment.`);
+      }
+    }
+  }
+  if (alignment) {
+    const known = new Set(analysisEntries);
+    const extra = [...new Set([...alignment.files, ...alignment.roots])].filter((f) => !known.has(f));
+    const roots = alignment.roots.filter((f) => !entryPoints.includes(f));
+    if (extra.length > 0) analysisEntries = [...analysisEntries, ...extra];
+    if (roots.length > 0) entryPoints = [...entryPoints, ...roots];
+    const mapped = Object.keys(alignment.imports).length + Object.keys(alignment.sites).length;
+    if (extra.length > 0 || roots.length > 0 || mapped > 0)
+      logger.debug(
+        `Load-closure alignment: ${extra.length} more file(s) analysed, ${roots.length} more root(s) ` +
+          `(scripts started by URL, copied or served), resolutions for ${mapped} importing file(s).`,
+      );
+  }
+
   timer.mark(`resolve app closure (${analysisEntries.length} files)`);
   // Ask pass 1 to serialize its value flow so the taint pass can read it instead
   // of solving again. Only when the taint pass actually runs HERE — under
@@ -1099,6 +1153,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
     timeoutSec: effectiveTimeout,
     includePackages: effectiveInclude,
     ignoreDependencies,
+    ...(alignment ? { resolutionMap: { imports: alignment.imports, sites: alignment.sites } } : {}),
     maxIndirections: options.maxIndirections,
     approx: options.approx,
     approxTimeoutSec: options.approxTimeoutSec,
@@ -1154,6 +1209,12 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       );
     } catch (e) {
       logger.debug(`Framework model scan failed (continuing without it): ${String(e)}`);
+    }
+    try {
+      // Workers: the browser starts the script and delivers its messages.
+      frameworkEdges.push(...(await scanWorkerEdges(analysisEntries, [...(await workerEntryFiles(analysisEntries)), ...(alignment?.roots ?? [])], alignment?.wrappers ?? [])));
+    } catch (e) {
+      logger.debug(`Worker edge scan failed (continuing without it): ${String(e)}`);
     }
   }
 
@@ -1211,13 +1272,16 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       progress.phase('Proving statically whether the app can load the package at all');
       // The same walk also probes where the specs' member names are spelled —
       // the evidence for the API-absence proof on a package that DOES load.
-      const closure = await computeLoadClosure(analysisEntries, projectPath, { apiProbe: apiProbeFor(idToSpec.values()) });
+      // Reuse the walk made before the call graph; `appSourceFiles` there were the app's own files.
+      const closure = earlyClosure ?? await computeLoadClosure(analysisEntries, projectPath, { apiProbe: apiProbeFor(idToSpec.values()), platform, hasRuntimeScripts: !!options.runtimeScripts?.length, ...(options.servedDirs?.length ? { servedDirs: options.servedDirs } : {}) });
       // Pass the blockers through: a verdict that cannot name what withheld the
       // proof leaves the reader with a number and no way to act on it.
       staticLoadProof = {
         bounded: closure.bounded,
         loadedPackages: closure.loadedPackages,
         dynamicLoadBlockers: closure.dynamicLoadBlockers,
+        ...(closure.bundleRuleOff ? { bundleRuleOff: closure.bundleRuleOff } : {}),
+        ...(closure.boundedNote ? { boundedNote: closure.boundedNote } : {}),
         unresolved: closure.unresolved,
         unresolvedPackages: closure.unresolvedPackages,
         frameworkRuntime: closure.frameworkRuntime,
@@ -1424,6 +1488,7 @@ export async function runReachability(options: ReachabilityOptions): Promise<Rea
       contextLines,
       ...(options.taintScope ? { taintScope: options.taintScope } : {}),
       ...(taintIncludePackages ? { taintIncludePackages } : {}),
+      ...(alignment ? { resolutionMap: { imports: alignment.imports, sites: alignment.sites } } : {}),
       ...(fusedFragmentState ? { fusedFragmentState } : {}),
       // Present only when pass 1 really wrote it: an approx crash, a timeout or a
       // Jelly without the flag leave nothing, and the taint pass then solves for

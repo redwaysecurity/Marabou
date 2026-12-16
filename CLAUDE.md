@@ -13,15 +13,20 @@ It is **tool 1 of 2**. A future runtime Babel tracer (out of scope here) will em
 `src/core/function-identity.ts` as a cross-tool contract.
 
 Nested `CLAUDE.md` files load only when working under their directory and hold that subsystem's
-detail: `src/inventory/` (Stage 1), `src/reachability/jelly/` (verified Jelly facts),
+detail: `src/inventory/` (Stage 1), `src/reachability/analysis/` (the load closure and its browser-bundle rules), `src/reachability/jelly/` (verified Jelly facts),
 `src/reachability/framework/` (framework-mediated call edges), `src/reachability/taint/` (the
-data-flow pass), `src/server/` (the web platform), `src/util/` (the scan log) and `vendor/jelly/`
+data-flow pass), `src/reachability/taint/backends/` (the four taint backends), `src/server/` (the web platform), `src/util/` (the scan log) and `vendor/jelly/`
 (the fork deltas). Cross-cutting rules stay here.
 
 ## Commands
 
 ```bash
 npm run typecheck    # tsc --noEmit (does NOT cover web/ or test/)
+npm test                                                   # vitest run, whole suite (the 58 *e2e.test.ts files spawn real Jelly and dominate it)
+npx vitest run test/reachability/verdict.test.ts           # one file
+npx vitest run test/reachability/verdict.test.ts -t 'name' # one test by name
+npx vitest run --exclude '**/*e2e.test.ts'                 # fast loop: everything but the Jelly e2e (nine older files are named *-e2e.test.ts, no dot)
+npm run build        # tsc → dist/ (also runs on `npm install` via `prepare`)
 npx tsx src/cli.ts <subcommand> ...                                     # run CLI from source (alias: npm run dev -- ...)
 npx tsx src/cli.ts reachability <project> --specs <path> --log scan.ndjson   # + debug log
 npm run measure:coverage          # taxonomy/edge measurement over the OSS app corpus
@@ -30,6 +35,7 @@ python3 -I scripts/corpus/run_cli_corpus.py --out DIR [--strategy per-package|sh
 CORPUS=DIR RUN_DIR=RUN python3 -I scripts/corpus/run_web_corpus.py reset|submit|wait|collect   # drive the WEB server over the corpus; dumps every finding of each analysis, built-in (MARABOU-*) included
 python3 -I scripts/corpus/diff_all_findings.py BEFORE/out AFTER/out   # every finding: verdict/taint/confirmed, sink sets, review sinks, trust, exposure, built-in counts
 python3 -I scripts/corpus/builtin_findings_db.py STATE_BEFORE STATE_AFTER   # built-in findings from the DB, for runs collected before 2026-12-08
+python3 -I scripts/corpus/check_expected.py --corpus DIR (--cli DIR | --web OUTDIR) [--prefix COV-lc-]   # results vs each case's expected values; a case marked known_gap is reported apart from failures
 python3 -I scripts/corpus/compare_cli_web.py --a cli:DIR --b web:OUTDIR:STATE.json --out PREFIX   # CLI vs web (or run vs run) per field
 npm --prefix web run typecheck
 ```
@@ -39,8 +45,13 @@ CLI subcommands (`src/cli.ts`): `inventory` | `gen-specs` | `reachability` | `se
 PACKAGED CLI, compiled by `npm run build` and by `scripts/marabou.sh up`/`rebuild` — it is never kept in
 sync by edits, so a `dist/` invocation after a pull is stale until rebuilt.
 A new CLI flag goes in BOTH `src/cli.ts` (Commander) and the cheat-sheet in `src/util/banner.ts`.
+There is no linter or formatter: `npm run typecheck`, `npm --prefix web run typecheck` and vitest are
+the whole gate. CLI exit codes: 1 error, 3 confirmed finding, 4 spec gap (`--fail-on-spec-gap`),
+5 script exposure (`--fail-on-script-exposure`). A release bumps the version in THREE places —
+`package.json`, `web/package.json` (and both lockfiles), `.version(...)` in `src/cli.ts` — plus a
+`CHANGELOG.md` entry whose breaking changes each carry a *Migration:* line.
 
-**Node 22+ is required in practice** although the root `package.json` says `>=18`: the vendored
+**Node 22+ is required in practice** although the root `package.json` says `>=18` (and still describes itself as "Stage 1" only): the vendored
 Jelly declares `engines.node >=22` and hard-exits on older Node, which shows up as a healthy server
 on which every analysis fails with exit 255. `scripts/marabou.sh` refuses to start on an older major.
 
@@ -63,10 +74,10 @@ symlinks the fork, which then resolves its own `@babel/*` copies and silently br
 change `vendor/jelly/src`, `npm run build` inside `vendor/jelly`, re-run `npm install`. Static mode
 needs no GraalVM (`SETUP.md`).
 
-The six fork deltas Marabou depends on are listed in `vendor/jelly/CLAUDE.md` (loads when working
+The seven fork deltas Marabou depends on are listed in `vendor/jelly/CLAUDE.md` (loads when working
 under the fork) and in `SETUP.md`.
 
-Fork-only flags passed by `buildJellyArgs`: `--dataflow-json`, `--approx-timeout`,
+Fork-only flags passed by `buildJellyArgs`: `--dataflow-json`, `--resolution-map`, `--approx-timeout`,
 `--approx-module-timeout`. `--matches-file`, `--reachable-file`, `--max-file-size` are upstream 0.13.
 Marabou deliberately does NOT pass the fork's `--parse-cache` (measured useless; `--parse-cache-max-mb`
 is a no-op there).
@@ -123,9 +134,13 @@ Jelly builds the call graph and matches API patterns; Marabou decides reachabili
   taint source taxonomy. Auto-detected from deps (react-native/expo wins; any `WEB_SIGNALS` dep → web;
   else RN). `--platform` overrides.
 - `entrypoints/detect.ts`: RN = `AppRegistry.register*` + Expo `registerRootComponent`; web SPA =
-  `createRoot`/`hydrateRoot`/`ReactDOM.render` with `src/main.tsx`/`index.tsx` fallbacks; meta-frameworks
+  `createRoot`/`hydrateRoot`/`ReactDOM.render` with `src/main.tsx`/`index.tsx` fallbacks — each also found
+  through a BINDING of its module (`mountsThroughBinding`: a named or renamed import, a destructured `require`,
+  Preact), because one file matching the usual spelling otherwise roots the app at that file alone; meta-frameworks
   (`web-routes.ts`, file-system routing → every route file is an entry): Next.js (`pages/`, `app/`,
-  `src/` variants, `middleware`), Remix AND React Router v7 framework mode (gated on `@react-router/dev|
+  `src/` variants, and the files Next runs by name — `middleware.*`, `proxy.*`, `instrumentation.*` — through
+  the ONE matcher `entrypoints/next-root-files.ts`, shared with the feature gate, the exposure detectors and the
+  taint runtime), Remix AND React Router v7 framework mode (gated on `@react-router/dev|
   node|serve` or `react-router.config.*` — plain `react-router(-dom)` is a library inside SPAs and must
   NOT root the app at `app/`), SvelteKit (`src/routes`, `src/lib/server`, hooks), Nuxt (`server/**`),
   Vue/Svelte SPA mount markers. Over-approximating entries only adds roots. Jelly cannot parse
@@ -295,7 +310,9 @@ nothing ever synthesizes a missing end.** The rest is in `src/util/CLAUDE.md`.
   load-closure proof** (`analysis/load-closure.ts#computeLoadClosure`): Marabou walks the app's real
   `import`/`require` graph DOWN into `node_modules` (follows real `require('P')` calls, so hoisting-
   proof; builtins are leaves; `.d.ts` skipped; Flow files fall back to a regex scan; **data/asset
-  specifiers are leaves** (`NON_CODE_EXT`, `.node` excluded); a package ABSENT from an installed
+  specifiers are leaves** (`NON_CODE_EXT`, `.node` excluded), and so is a specifier that RESOLVES to a
+  data file or to a `.d.ts` with no code beside it (`resolveBare`'s `leaf`, decided only when no JS
+  resolved and after the workspace source fallback); a package ABSENT from an installed
   `node_modules` is a safe leaf, but NO `node_modules` at all keeps the closure `unbounded`). If the
   closure is **`bounded`** (no dynamic-external or unresolved load) and does not contain P →
   `not-reachable`, surviving the collapse and overriding the ambiguity gate. **A static-load
@@ -346,11 +363,29 @@ nothing ever synthesizes a missing end.** The rest is in `src/util/CLAUDE.md`.
   counts every specifier of P; a subpath counts its normalised self. Item 6 of the 2026-12-04 batch;
   its edge cases are pinned one test each in `binding-absence.test.ts`.
   Both run only on the no-match branch, so they can never cost a `reachable`/`used-in-app`.
+- **The load closure's browser-bundle rules never apply where Node may run the code.** A per-run
+  browser-only test (`analysis/bundle-scope.ts`) gates three narrowings — a pattern `import()` walks
+  its prefix directory, a dynamic request reaches only what a supported bundler builds in (option C),
+  a run-time loader reaches only served files (bundle chunks, copied files) — and each depends on the
+  bundler config's entries, aliases and copy rules being read whole (`entrypoints/bundler-aliases.ts`,
+  never executed). A `not-reachable` that used them says so in its reason (`boundedNote`); an
+  `unknown` they could not lift says why (`bundleRuleOff`). Details in
+  `src/reachability/analysis/CLAUDE.md`.
+- **The call graph and taint get the load closure's files and resolutions, and only ever gain from
+  them** (`LoadClosure.alignment`, `alignToLoadClosure`, default ON in the ENGINE so both surfaces
+  and every fork behave alike; `--no-closure-alignment`). Walked app files are analysed; scripts
+  started on their own (worker URLs, copied and served files) are analysed and are BFS roots; the
+  resolutions Node would not make and the targets of pattern `import()` sites go to Jelly as
+  `--resolution-map` (fork delta 7, additive to Jelly's own resolution) and to the taint pass's own
+  solve. The closure is computed from the app's files BEFORE they are extended, so the static proofs
+  never see the extension. Worker control flow is two framework models (`framework/worker-edges.ts`).
 - **Framework exposure is additive and never a default** (`analysis/next-exposure.ts` + `next-config.ts`,
   Part 1 of the 2026-12-07 round). A spec's `exposure: { all, any, host }` names detector ids
   (`EXPOSURE_FEATURES`); each detector returns exposed / not-exposed / unknown with evidence from the
   project's files and a PARSED-never-executed `next.config`. Presence is matched loosely (over-detecting
-  only yields `exposed`), except directives (`'use server'`, `'use cache'`), which must be statements;
+  only yields `exposed`); whatever a detector needs ABSENT is read from the AST (`analysis/next-exposure-ast.ts`:
+  directives, redirects, cookie stores, forwarded fetches, the imports that could carry the call) and what a file
+  does not decide — an import outside Next/React/builtins/assets, a file that does not parse — is `unknown`;
   `not-exposed` needs a complete scan and literal config keys; a function-export config, an env value, a
   spread, several Next roots → `unknown`. **No detector compares a version**: what depends on the installed release (does `images.unoptimized` gate `/_next/image`, which bundler `next build` defaults to, does `next start` pin the host) is a VERSION FACT stated by the spec under `exposure.when` (`analysis/exposure-version-facts.ts`: fixed vocabulary, zod-validated, `versionFactsFor` is the only place a version is compared; a lint test in `next-exposure.test.ts` fails on a version literal or `semver` in the detectors). No data, or an installed version no condition covers → `unknown`, never not-exposed. `host` conditions are never decided: only a DECLARED
   `--deployment managed` (default `self-hosted`; `projects.deployment`) turns a self-hosted-only advisory
@@ -403,9 +438,11 @@ and neutral codenames.
 ## Testing notes
 
 - Vitest picks up `test/**/*.test.ts` only; the tree mirrors `src/` (`inventory`, `reachability`,
-  `server`, `util`) plus `test/web`, which tests pure helpers from `web/src` under the ROOT vitest.
+  `server`, `util`) plus `test/web`, which tests helpers AND renders components from `web/src` under the ROOT vitest
+  (`vitest.config.ts` aliases `react`/`react-dom` to `web/node_modules`, so `npm --prefix web install`
+  must have run or those tests fail to resolve React).
   `tsconfig.json` excludes `test/` and `fixtures/`, so only vitest types the tests.
-- **`*.e2e.test.ts` spawn the REAL Jelly** against a fixture under `fixtures/` (one dir per scenario,
+- **`*e2e.test.ts` (`foo.e2e.test.ts`, and nine older `foo-e2e.test.ts` / `e2e.test.ts`) spawn the REAL Jelly** against a fixture under `fixtures/` (one dir per scenario,
   `rn-*`/`web-*` plus a few unprefixed) and dominate suite runtime. `fixtures/rn-vulnerable-app/`
   vendors tiny stand-in `lodash`/`react-native` packages (kept via `.gitignore` `!fixtures/**/
   node_modules/`) so the E2E needs no install or network. A new taint construct or framework model is

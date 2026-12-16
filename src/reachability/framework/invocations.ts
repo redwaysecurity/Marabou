@@ -27,6 +27,7 @@ import path from 'node:path';
 import { parse } from '@babel/parser';
 import { logger } from '../../util/logger.js';
 import { canonicalPath, canonicalPaths } from '../../util/paths.js';
+import { nextRootFileKind } from '../entrypoints/next-root-files.js';
 import {
   loadAliasConfig,
   resolveAlias,
@@ -38,6 +39,7 @@ import {
   CALL_INVOCATION_METHODS,
   ENTRY_DEFAULT_EXPORT_INVOCATIONS,
   USE_SERVER_EXPORT_INVOCATIONS,
+  NEXT_ROOT_FILE_EXPORT_INVOCATIONS,
   IMPORT_CALL_INVOCATIONS,
   JSX_INVOCATION_ATTRS,
   jsxModelAppliesTo,
@@ -1419,34 +1421,59 @@ export async function scanFrameworkInvocations(
       }
     }
 
+    // The module's exported FUNCTIONS, by exported name (`default` for the default export).
+    const exportedFunctions = (): { name: string; fn: any; st: any }[] => {
+      const out: { name: string; fn: any; st: any }[] = [];
+      for (const st of ast.program?.body ?? []) {
+        if (st?.type === 'ExportNamedDeclaration' && st.declaration) {
+          if (isFunctionNode(st.declaration)) out.push({ name: st.declaration.id?.name ?? '', fn: st.declaration, st });
+          else if (st.declaration.type === 'VariableDeclaration')
+            for (const d of st.declaration.declarations)
+              if (isFunctionNode(unwrapHandler(d.init))) out.push({ name: d.id?.type === 'Identifier' ? d.id.name : '', fn: unwrapHandler(d.init), st });
+        } else if (st?.type === 'ExportNamedDeclaration' && !st.source) {
+          for (const sp of st.specifiers ?? []) {
+            const local = sp.local?.type === 'Identifier' ? idx.named.get(sp.local.name) : undefined;
+            const exported = sp.exported?.type === 'Identifier' ? sp.exported.name : sp.exported?.value;
+            if (local) out.push({ name: typeof exported === 'string' ? exported : '', fn: local, st });
+          }
+        } else if (st?.type === 'ExportDefaultDeclaration') {
+          const d = unwrapHandler(st.declaration);
+          const fn = isFunctionNode(d) ? d : st.declaration?.type === 'Identifier' ? idx.named.get(st.declaration.name) : undefined;
+          if (fn) out.push({ name: 'default', fn, st });
+        }
+      }
+      return out;
+    };
+
     // --- a 'use server' module: every exported function is a Server Function ---
     // The directive must be the module's own (a Program directive), and only
     // function exports get an edge — an exported constant is not callable.
     if ((ast.program?.directives ?? []).some((d: any) => d?.value?.value === 'use server')) {
-      const moduleScope = ast.program ?? ast;
-      const caller = spanOf(moduleScope, file);
+      const caller = spanOf(ast.program ?? ast, file);
       for (const model of USE_SERVER_EXPORT_INVOCATIONS.filter(gated)) {
-        for (const st of ast.program.body ?? []) {
-          const fns: any[] = [];
-          if (st?.type === 'ExportNamedDeclaration' && st.declaration) {
-            if (isFunctionNode(st.declaration)) fns.push(st.declaration);
-            else if (st.declaration.type === 'VariableDeclaration')
-              for (const d of st.declaration.declarations) if (isFunctionNode(unwrapHandler(d.init))) fns.push(unwrapHandler(d.init));
-          } else if (st?.type === 'ExportNamedDeclaration' && !st.source) {
-            for (const sp of st.specifiers ?? []) {
-              const local = sp.local?.type === 'Identifier' ? idx.named.get(sp.local.name) : undefined;
-              if (local) fns.push(local);
-            }
-          } else if (st?.type === 'ExportDefaultDeclaration') {
-            const d = unwrapHandler(st.declaration);
-            const fn = isFunctionNode(d) ? d : st.declaration?.type === 'Identifier' ? idx.named.get(st.declaration.name) : undefined;
-            if (fn) fns.push(fn);
-          }
-          for (const fnNode of fns) {
-            const callee = spanOf(fnNode, file);
-            const site = spanOf(st, file);
-            if (caller && callee) edges.push({ caller, callee, model, ...(site ? { site } : {}) });
-          }
+        for (const { fn, st } of exportedFunctions()) {
+          const callee = spanOf(fn, file);
+          const site = spanOf(st, file);
+          if (caller && callee) edges.push({ caller, callee, model, ...(site ? { site } : {}) });
+        }
+      }
+    }
+
+    // --- a file Next.js runs by NAME: the function it exports is called by the server ---
+    // `middleware.*` / `proxy.*` export the request interceptor (named, or the default
+    // export); `instrumentation.*` exports the startup hooks. Only an ENTRY file counts:
+    // entry enumeration found it at the project root or in src/ through the shared matcher
+    // (`entrypoints/next-root-files.ts`), so a `lib/middleware.ts` helper gets no edge.
+    const rootKind = entrySet.has(path.resolve(file)) ? nextRootFileKind(path.basename(file)) : undefined;
+    if (rootKind) {
+      const caller = spanOf(ast.program ?? ast, file);
+      for (const model of NEXT_ROOT_FILE_EXPORT_INVOCATIONS.filter(gated)) {
+        const names = model.trigger.kind === 'next-root-file-export' && model.trigger.file === rootKind ? model.trigger.exports : [];
+        for (const { name, fn, st } of exportedFunctions()) {
+          if (!names.includes(name)) continue;
+          const callee = spanOf(fn, file);
+          const site = spanOf(st, file);
+          if (caller && callee) edges.push({ caller, callee, model, ...(site ? { site } : {}) });
         }
       }
     }

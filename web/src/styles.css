@@ -232,6 +232,9 @@ button.accent, a.btn.accent, a.btn-sm.accent {
 }
 button.accent:hover:not(:disabled), a.btn.accent:hover:not(:disabled), a.btn-sm.accent:hover:not(:disabled) { filter: brightness(1.05); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.3) inset, 0 10px 22px -8px var(--accent-glow); }
 button.btn-sm, a.btn-sm { padding: 5px 11px; font-size: 12.5px; border-radius: 8px; }
+button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.danger:hover:not(:disabled) { filter: brightness(1.06); }
+button.danger:focus-visible { outline: 2px solid var(--danger); outline-offset: 2px; }
 /* A <button> is inline-block and never underlined; an anchor is neither, so it
    needs both said explicitly — including on :hover, where the generic
    `a:hover { text-decoration: underline }` would otherwise win on equal
@@ -385,6 +388,95 @@ a.advisory-link:focus-visible { outline: 2px solid var(--accent); outline-offset
   line-height: 1.15;
 }
 .project-path { font-family: var(--font-mono); font-size: 12px; color: var(--muted); margin: 4px 0 16px; word-break: break-all; }
+/* Project page: the "Application scope" settings — a grid of compact cards. */
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.app-scope { margin-bottom: 16px; }
+.app-scope-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 2px 8px; }
+.app-scope-grid { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: stretch; }
+/* Side by side, every card is the same size: equal columns, and equal rows (`1fr`
+   rows take the tallest card's height), so "Analysis options" matches the lists. */
+@media (min-width: 1024px) { .app-scope-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 1fr; } }
+.app-scope .scope-card { padding: 14px 16px; margin: 0; min-width: 0; }
+.scope-title { margin: 0; font-family: var(--font-display); font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.scope-summary { margin: 2px 0 10px; }
+.scope-more { margin-top: 8px; font-size: 12.5px; }
+.scope-more > summary { cursor: pointer; color: var(--accent-ink, var(--accent)); width: fit-content; border-radius: 4px; }
+.scope-more > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scope-more > div { margin-top: 6px; }
+.scope-more-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.scope-error { margin: 8px 0 0; }
+.scope-saved { margin: 8px 0 0; }
+.scope-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 16px; align-items: center; font-size: 13px; }
+.scope-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.scope-option.check { justify-content: flex-start; cursor: pointer; }
+.scope-option.check input { margin: 0; flex: 0 0 auto; }
+.scope-option select { min-width: 0; max-width: 60%; }
+.chip-list { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; }
+.chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 8px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--line); font-size: 11.5px; color: var(--text-2); }
+.chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .pill-x:focus-visible, .chip-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chip-more-item { display: inline-flex; }
+button.ghost.chip-more { padding: 1px 8px; font-size: 12px; border-radius: 7px; }
+.chip-empty { margin: 0 0 8px; }
+.chip-add { display: flex; gap: 8px; align-items: center; }
+.chip-add input { flex: 1 1 auto; min-width: 0; padding: 6px 10px; font-size: 13px; }
+.chip-help, .chip-note { margin: 6px 0 0; }
+
+/* Home page: one collapsible card per project, a compact row when collapsed. */
+.project-list { display: flex; flex-direction: column; gap: 8px; }
+.project-list-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 10px; }
+.project-list .project-card { padding: 0; margin: 0; }
+.project-list .project-card:hover { transform: none; }
+.project-list, .project-list-head-wrap {
+  /* checkbox, chevron, name, path, date, status, three counts, remove — shared by the rows and the header above them */
+  --project-cols: 15px 26px minmax(110px, 1.1fr) minmax(0, 1.6fr) 108px 74px 108px 108px 100px 26px;
+}
+.project-row { display: grid; grid-template-columns: var(--project-cols); align-items: center; gap: 12px; padding: 9px 12px; cursor: pointer; min-width: 0; }
+.project-row .project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; color: inherit; }
+.project-row-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.project-row-last, .project-row-counts { display: contents; }
+.project-row-date, .project-row-never { white-space: nowrap; }
+.project-row-never { grid-column: span 2; }
+.project-row-counts .count-badge { justify-self: start; }
+/* The header row: one sort button per column. */
+.project-list-head { display: grid; grid-template-columns: var(--project-cols); align-items: center; gap: 12px; padding: 0 13px 6px; }
+.project-col-head { min-width: 0; }
+.project-col-head.col-name { grid-column-start: 3; }
+.project-sort {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px; margin-left: -4px;
+  border: 0; border-radius: 6px; background: none; box-shadow: none; cursor: pointer;
+  font: inherit; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); white-space: nowrap;
+}
+.project-sort:hover { color: var(--text); background: var(--surface-2); transform: none; }
+.project-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.project-col-head.active .project-sort { color: var(--text); }
+.project-sort-arrow { display: inline-block; width: 9px; font-size: 8px; line-height: 1; color: var(--accent-ink); }
+.count-badge { display: inline-flex; align-items: baseline; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; color: var(--muted); border: 1px solid var(--line); }
+.count-badge.hot { color: var(--pv); border-color: color-mix(in srgb, var(--pv) 45%, transparent); background: color-mix(in srgb, var(--pv) 9%, transparent); }
+.analysis-status.done { color: #2f7d3d; }
+.analysis-status.running { color: #b0831f; }
+.analysis-status.failed { color: var(--danger); }
+.project-toggle { flex: 0 0 auto; width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.project-toggle:focus-visible, .project-row a:focus-visible, .project-row button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-chevron { display: inline-block; transition: transform 0.14s ease; }
+.project-card.expanded .project-chevron { transform: rotate(90deg); }
+.project-body { padding: 4px 16px 16px 50px; border-top: 1px solid var(--line); }
+.project-body[hidden] { display: none; }
+.project-list .project-remove { position: static; flex: 0 0 auto; }
+.project-select { flex: 0 0 auto; width: 15px; height: 15px; margin: 0; cursor: pointer; }
+.project-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-card.selected { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 4%, var(--surface, #fff)); }
+@media (max-width: 900px) {
+  /* No room for ten columns: the rows wrap as before, the header becomes a strip of sort buttons. */
+  .project-row { display: flex; flex-wrap: wrap; }
+  .project-row .project-name { flex: 0 1 auto; max-width: 60%; }
+  .project-row-path { flex: 1 1 100%; order: 5; }
+  .project-row-last, .project-row-counts { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .project-row-last { margin-left: auto; }
+  .project-row-counts { flex: 1 1 auto; flex-wrap: wrap; }
+  .project-row-never { grid-column: auto; }
+  .project-list-head { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 0 4px 8px; }
+}
 .project-remove { position: absolute; top: 12px; right: 12px; }
 
 /* VEX status ledger — a stacked meter of triage counts */
@@ -1229,11 +1321,34 @@ tr.spec-disabled td:not(:first-child):not(:last-child) { opacity: 0.5; }
 
 /* --- workspace summary (projects page): the cards added up + the history --- */
 .ws-summary { margin-bottom: 22px; }
-.ws-stats { margin-top: 14px; gap: 36px; }
-.ws-verdicts { grid-template-columns: repeat(4, minmax(0, 1fr)); max-width: 560px; margin-top: 16px; }
-.ws-ledger { margin-top: 18px; max-width: 560px; }
-/* The chart gets a band of its own here, not a slot in a stats row. */
-.ws-trend { flex: initial; padding-left: 0; border-left: 0; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+/* Two panes: the numbers as stat tiles, the history chart beside them; stacked, numbers first, when narrow. */
+.ws-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: stretch; margin-top: 12px; }
+.ws-figures { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ws-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ws-tile {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 4px; min-width: 0;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2);
+}
+.ws-tile-label { font-size: 11px; line-height: 1.25; color: var(--text-2); }
+.ws-tile b { font-family: var(--font-display); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+.ws-tile b.hot { color: var(--danger); }
+.ws-tile b.ok { color: #2f8a45; }
+.ws-verdicts { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0; }
+/* The chart fills its pane: no band of its own, no rule above it. */
+.ws-trend { flex: initial; align-self: center; min-width: 0; padding-left: 24px; border-left: 1px solid var(--line); }
+.ws-trend-note { margin: 0; }
+.ws-ledger { display: flex; align-items: center; gap: 14px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ws-ledger .eyebrow { flex: 0 0 auto; }
+.ws-ledger-meter { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 14px; }
+.ws-ledger-meter .ledger { flex: 1 1 120px; margin: 0; }
+.ws-ledger-meter .ledger-legend { flex: 0 0 auto; margin: 0; }
+@media (max-width: 767px) {
+  .ws-body { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .ws-tiles, .ws-verdicts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ws-trend { padding-left: 0; border-left: 0; padding-top: 12px; border-top: 1px solid var(--line); }
+  .ws-ledger, .ws-ledger-meter { flex-direction: column; align-items: stretch; gap: 8px; }
+  .ws-ledger-meter .ledger { flex: none; }
+}
 
 /* npm-script contexts on a finding (separate from the app-runtime verdict). */
 .script-contexts { margin: 10px 0; padding: 10px 12px; border: 1px dashed var(--border, #d0d4dc); border-radius: 8px; }

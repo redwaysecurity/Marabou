@@ -1,5 +1,163 @@
 # Changelog
 
+## 1.2.0 — 2026-12-16
+
+### Breaking changes
+
+No flag, report field, route or exit code was removed or renamed. What breaks is what a run
+*answers* and what it needs installed:
+
+- **The call graph and the taint pass follow the load closure by default.** Files the closure
+  found loaded are analysed and its resolutions are used, so findings move from `unknown` /
+  `used-in-app` to `reachable`, some gain a confirmed data flow, and **exit 3 can fire where it
+  did not**. Cost: about 2× on a package that ships dual builds, +3.9% over the second CLI corpus.
+  *Migration:* nothing to do for the better answer; pass `--no-closure-alignment` for the previous
+  one. Review a CI gate on exit 3 before upgrading it.
+- **`not-reachable` from the browser-bundle rules.** In a project only a browser runs, a pattern
+  `import()`, a dynamic request and a run-time loader no longer unbound the closure, so advisories
+  that read `unknown` can read `not-reachable` (the reason names the rule and the browser-only
+  test's evidence).
+  *Migration:* if Node also runs the code and nothing in the project shows it, declare it —
+  `--runtime-scripts <script>` (CLI) or "Runtime scripts" in the project settings (web); declare
+  directories a backend serves with `--served-dir`.
+- **More entry points.** `proxy.*` (Next 16), `instrumentation.*` and `middleware.*` in every
+  extension Next accepts are entries, and a mount call is found through the binding of its module,
+  not only its usual spelling. Packages those files load stop reading `not-reachable`.
+  *Migration:* none; `--entry` still overrides detection.
+- **Next.js exposure: `unknown` where a text match answered `not-exposed`.** `middleware-redirect`,
+  `edge-cookies`, `route-forwards-fetch`, `server-fetch-with-body`, the `'use server'` /
+  `'use cache'` directives and `dev-server-in-production` read the AST; what a file does not decide
+  (an import that could carry the call, a file that does not parse) is `unknown`.
+  `server-fetch-with-body` reads `unknown` for most apps.
+  *Migration:* a consumer that filters on `exposure.outcome === 'not-exposed'` will see fewer such
+  findings; treat `unknown` as "not decided", as before.
+- **`npm install` is required after pulling.** The vendored Jelly gained `--resolution-map`, which
+  Marabou passes whenever the closure resolved something Node would not (an alias, an extra
+  condition, a pattern `import()`); with the previous install those analyses fail on an unknown
+  option.
+  *Migration:* `npm install` at the repository root (it rebuilds `dist/` through `prepare`), then
+  `scripts/marabou.sh restart` for the web platform.
+- **Database migration `0027`** adds `projects.served_dirs`.
+  *Migration:* start the server with `scripts/marabou.sh up` or `restart`; both back the database
+  up and apply it. A server started any other way fails on the missing column.
+- **Web: deleting a project cancels its running and queued analyses and removes its debug logs.**
+  *Migration:* download a log you want to keep before deleting the project.
+
+### Text detection replaced by parsing (audit of 2026-12-15)
+
+Nine places where a text match could produce a false negative. Each was reproduced by a failing
+test before it was fixed.
+
+- **Browser-only test**: every npm script is judged by its command head; `node serve.js`, a path
+  or a flag that contained `serve`, `ng` or `turbo`, a process manager, a watcher or an unknown
+  command no longer leave a Node-run project "browser-only".
+- **Next.js root files**: one matcher (`entrypoints/next-root-files.ts`) for entries, the
+  `requiresFeature: middleware` gate and the exposure detectors — `proxy.*`, `instrumentation.*`,
+  every extension, `src/`.
+- **Babel config**: a JavaScript config is parsed; `helpers: false` in a comment or on another
+  plugin no longer drops the `@babel/runtime` force-add, and an option the AST cannot decide counts
+  as enabled.
+- **Taint runtime**: a file is server code by its project-relative path and only under the
+  framework that has the convention; a checkout below a directory named `server/` no longer turned
+  every sink into server code (confirmed client flows were being dropped).
+- **Bundler config**: resolver plugins, HTML module scripts and builds driven by a Node script are
+  read from the AST; a config that was not read whole is incomplete.
+- **Exposure detectors**: see the breaking change above.
+- **Entry detection**: mounts through a module binding.
+- **Unparsable files**: in the text fallback only a closed string literal is a static load
+  (`require('./locale/' + name)` is a computed one), and `export { x } from 'p'` is a re-export.
+- **`<pkg>.default` patterns** are the default export called or rendered — a binding, not a member
+  name: a spec whose only pattern ended in `.default` could be proved absent while the app called
+  it. For the 72 bundled specs that pair it with `call <pkg>`, the word `default` spelled somewhere
+  in the app no longer blocks the proof.
+
+### The static load closure
+
+- **Fewer false "unresolved import" blockers.** A dependency that resolves to a data file or to
+  types only is a leaf; a types-only `types` entry beside a JS `main` follows the JS; an unbuilt
+  workspace member imported through `dist/esm/x` is followed in `src/x`; a package-private
+  `#import` follows every condition; imports the compiler erases are not imports.
+- **Browser-bundle rules**, applied only where nothing but a browser can run the code (a per-run
+  test that names the condition that failed): a pattern `import()` walks its prefix directory; a
+  dynamic request reaches only what a supported bundler builds in (webpack 5, Rollup, Vite ≤ 7,
+  esbuild); a run-time loader (a worker URL, `importScripts`, AMD, SystemJS) reaches only served
+  files. The bundler's entry map roots the scan, its aliases are resolved, and its copy rules are
+  read: a copied package counts as loaded. A `not-reachable` that used a rule says so in its reason.
+- **`--served-dir <path...>`** / "Served directories" in the project settings: directories a
+  backend serves beyond the build output. Their files are followed; a package they import or name
+  by a `node_modules` path counts as loaded.
+
+### The call graph and taint follow the load closure
+
+- The files the closure found loaded are analysed, the requests that lead to them resolve the way
+  the closure resolved them (aliases, `exports`/`#imports` conditions, unbuilt workspace sources,
+  pattern `import()` targets), and scripts the page starts on their own (worker URLs, copied and
+  served files) are roots. Findings that were `unknown` or `used-in-app` for lack of a visible file
+  can now be `reachable`, and their data flow confirmed. `--no-closure-alignment` restores the
+  previous behaviour.
+- A build only the `react-server` export condition selects is analysed only where the project can
+  select that condition (a server-components framework or package, a script or bundler config that
+  names it); elsewhere it was doubling the analysis of `react`, `react-dom` and `react-router`.
+- **Next.js `middleware` / `proxy` and instrumentation hooks**: the function such a file exports
+  (named, or the default export; `register`, `onRequestError`) is called by the Next server, so the
+  vulnerable call inside it reads `reachable` instead of `used-in-app`. `req.nextUrl` is a request
+  source under the parameter name `req` as well as `request`.
+- **Web workers**: a call edge from `new Worker(new URL(...))` — or a blob-URL wrapper class whose
+  every use passes a literal URL — to the worker script, and from there to its `onmessage` handler.
+
+### Web
+
+- **Home page: project cards are collapsed by default.** A collapsed card is one row — name, path,
+  the last analysis's date and status (done / running / failed), and the confirmed / reachable /
+  unknown counts; expanded it shows what the card showed before. The chevron or the header toggles
+  it, "Expand all" / "Collapse all" sit above the list, and the expanded cards are remembered per
+  browser. `GET /api/projects` gains `lastAnalysis`.
+- **Home page: select several projects and delete them in one action.** A checkbox per row, "Select
+  all", and "Delete selected (N)" behind a confirmation that names the projects. New route
+  `POST /api/projects/delete { ids }`: all or none in the database, unknown ids reported.
+- **Home page: the project list sorts by its columns.** A header row above the list has one button
+  per column of a collapsed row — project, path, last analysis, status, confirmed, reachable,
+  unknown. A click sorts, a second click flips the direction; names sort in natural order
+  ("proj2" before "proj10"), status as running, failed, done, and a project never analysed is last
+  in both directions. The choice is remembered per browser; "Default order" returns to the
+  server's (most recently added first). Shift-click on a checkbox selects the range on screen.
+- **Home page: a compact "All projects" summary.** The numbers are stat tiles beside the history
+  chart (stacked under 768 px), the triage ledger one line under both: 239 px tall instead of 446.
+  The "Table" toggle and its table are gone — every value it listed is in the chart's readout,
+  which the pointer and the arrow keys both reach.
+- **Project page: a compact "Application scope" section.** App packages, Served directories,
+  Runtime scripts and the single-value options (deployment, host OS, npm-script analysis, stored
+  data) are four cards in a two-column grid instead of three full-width ones; each list is chips
+  with a remove button, one input (a pasted comma- or newline-separated list adds several) and a
+  "+N more" toggle past six; the long explanations sit behind "Learn more". Settings, validation
+  and requests are unchanged.
+- **Finding page: the data-flow card no longer lists every source above the sinks.** The flat
+  "Source: …; …; …" line is gone; the sink cards follow the status directly, and each sink's flow
+  still starts at its own source.
+- **Deleting a project now also cancels its running and queued analyses and removes its debug-log
+  files** (single and bulk delete). Before, the job ran on to a result nothing could store, and the
+  logs stayed on disk until the retention prune.
+
+### Operations
+
+- Migration `0027` adds `projects.served_dirs`; `scripts/marabou.sh up` / `restart` applies it.
+- The vendored Jelly gains `--resolution-map` (fork delta 7): run `npm install` after pulling.
+
+### Known limitations
+
+- **A script exposed on `window` and called from an inline `<script>` or another bundle**
+  (`window.renderWidget = …`) has no caller the analysis can see: its body reads `used-in-app`
+  at best, and a flow into it is not followed.
+- **Next.js exposure, "server fetch with a body"**: any import the route file makes outside
+  Next, React and Node builtins could carry the call, so the detector answers `unknown` rather
+  than not-exposed. A finer rule (follow the local import and read it) is planned.
+- **Babel configuration**: a config that computes its plugins or presets (`api.env()`, a spread,
+  a helper call) is read as "may inject any runtime"; evaluating such configs is planned.
+- **Vue and Svelte single-file components** are not parsed: client code of those frameworks is
+  not analysed, their server routes are.
+- **`--taint-strategy shared`** stays experimental (a source the union artifact cannot anchor
+  reads `unknown`; dependency-internal sinks can be missing).
+
 ## 1.1.0 — 2026-12-09
 
 ### Breaking changes

@@ -115,11 +115,12 @@ function getLoadClosure(
   projectPath: string,
   appPackages: string[],
   runtimeScripts: string[] = [],
+  servedDirs: string[] = [],
 ): Promise<LoadClosure | null> {
   // Keyed by scan AND app scope: the closure descends into the project's own
   // packages, so a changed `appPackages` is a different closure — and so is a
   // changed `runtimeScripts` (their entries are app entries, exactly as in the fork).
-  const key = `${scanId}|${appPackages.join(',')}|${runtimeScripts.join(',')}`;
+  const key = `${scanId}|${appPackages.join(',')}|${runtimeScripts.join(',')}|${servedDirs.join(',')}`;
   let p = loadClosureByScan.get(key);
   if (!p) {
     p = (async () => {
@@ -137,7 +138,7 @@ function getLoadClosure(
       const entryPoints = [...new Set([...detected, ...runtimeEntries])];
       const appFiles = await resolveAppModuleClosure(entryPoints, projectPath, appPackages);
       if (appFiles.length === 0) return null;
-      return computeLoadClosure(appFiles, projectPath);
+      return computeLoadClosure(appFiles, projectPath, { platform, hasRuntimeScripts: runtimeScripts.length > 0, ...(servedDirs.length ? { servedDirs } : {}) });
     })().catch(() => null);
     loadClosureByScan.set(key, p);
     // Evict the oldest entries (Map preserves insertion order).
@@ -307,6 +308,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
 
       const projectSettings = await ctx.repo.getProject(projectId);
       const runtimeScripts = projectSettings?.runtimeScripts ?? [];
+      const servedDirs = projectSettings?.servedDirs ?? [];
       const installedNames = new Set(inventory.dependencies.map((d) => d.name));
       let exposureFacts: NextFacts | undefined;
       /**
@@ -365,6 +367,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
               deployment: projectSettings?.deployment ?? 'self-hosted',
               ...(projectSettings?.hostOs ? { hostOs: projectSettings.hostOs } : {}),
               ...(runtimeScripts.length ? { runtimeScripts } : {}),
+              ...(servedDirs.length ? { servedDirs } : {}),
             },
             exposureFacts,
           );
@@ -419,7 +422,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
       // NOT when the app's load closure contains the package: a devDependency that a
       // declared runtime script — or the app itself — imports does run at runtime.
       // The closure is rooted at the app entries plus the runtime scripts' entries.
-      const runtimeClosure = scanId ? await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts) : null;
+      const runtimeClosure = scanId ? await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts, servedDirs) : null;
       const loadedAtRuntime = runtimeClosure?.loadedPackages.has(pkg) === true;
       if (!loadedAtRuntime && packageScope(inventory, pkg) === 'dev') {
         const logName = await shortCircuitLog(
@@ -440,7 +443,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
       // hoisted up front so an unloadable package finishes in seconds instead of
       // minutes.
       if (scanId) {
-        const closure = await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts);
+        const closure = await getLoadClosure(scanId, root, projectSettings?.appPackages ?? [], runtimeScripts, servedDirs);
         if (closure?.bounded && !closure.loadedPackages.has(pkg)) {
           const logName = await shortCircuitLog(
             `The app's static load closure is BOUNDED and does not contain "${pkg}", so nothing ` +
@@ -457,7 +460,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
           const analysisId = await ctx.repo.createAnalysis(projectId, pkg, scanId, logName);
           await ctx.repo.completeAnalysis(
             analysisId,
-            await withContexts(await withBuiltins(staticLoadNotReachableReport(pkg, root, specs, installedVersions.get(pkg) ?? []))),
+            await withContexts(await withBuiltins(staticLoadNotReachableReport(pkg, root, specs, installedVersions.get(pkg) ?? [], closure.boundedNote))),
           );
           return reply.code(200).send({ analysisId, done: true, package: pkg });
         }
@@ -486,7 +489,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
       // path ∪ callers, callers the bounded load closure omits pruned (config-named
       // ones kept), the rest capped by request > project > default.
       const scope = analysisScope(inventory, reverseDeps, pkg, {
-        loadClosure: scanId ? await getLoadClosure(scanId, root, appPackages, runtimeScripts) : null,
+        loadClosure: scanId ? await getLoadClosure(scanId, root, appPackages, runtimeScripts, servedDirs) : null,
         configNamed: await configNamedPackages(root, inventory),
         ...(() => {
           const cap = effectiveMaxScopePackages(
@@ -516,6 +519,7 @@ export function registerAnalyzeRoutes(app: FastifyInstance, ctx: ServerContext):
           logFile,
           appPackages,
           ...(runtimeScripts.length ? { runtimeScripts } : {}),
+              ...(servedDirs.length ? { servedDirs } : {}),
           specs,
           approx: true,
           // Precedence: this request > the project's saved budget > the built-in

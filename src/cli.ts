@@ -63,7 +63,7 @@ program
     'Reachability-based SCA for React Native (Hermes) apps. ' +
       'Stage 1: inventory (lockfile + OSV). Stage 2: reachability (call graph via Jelly).',
   )
-  .version('1.1.0')
+  .version('1.2.0')
   .option('-v, --verbose', 'verbose logging to stderr', false)
   .option('--no-progress', 'disable the progress indicator')
   .showHelpAfterError('(run `marabou --help` to see the usage options)')
@@ -259,6 +259,19 @@ program
       'npm-script context on each finding and never changes the app-runtime verdict.',
   )
   .option(
+    '--served-dir <path...>',
+    'directories a backend serves BEYOND the build output (a Go/Java/PHP server that also serves ' +
+      'public/vendor): their files are followed like copied files, and a package they import or name ' +
+      'by a node_modules path counts as loaded. Project-relative. Repeatable.',
+  )
+  .option(
+    '--no-closure-alignment',
+    'do NOT hand the call graph and the taint pass the files the load closure found loaded (aliased ' +
+      'imports, extra exports/imports conditions, the source of an unbuilt workspace member, pattern ' +
+      'import() targets, scripts started by URL, copied and served files). On by default; turning it ' +
+      'off only removes files, edges and roots — the behaviour before 2026-12-14.',
+  )
+  .option(
     '--max-indirections <n>',
     `bound Jelly's points-to fixpoint (fewer = less memory, marks the run reduced). ` +
       `Default ${DEFAULT_MAX_INDIRECTIONS}, the same bound the web applies; 0 = unbounded.`,
@@ -401,6 +414,8 @@ program
         analyzePackages?: string[];
         appPackages?: string[];
         runtimeScripts?: string[];
+        servedDir?: string[];
+        closureAlignment?: boolean;
         navigationSinks?: boolean;
         storageSources?: boolean;
         scripts?: 'contexts' | 'analyze';
@@ -534,6 +549,8 @@ program
               includePackages: opts.analyzePackages,
               appPackages: opts.appPackages,
               ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              ...(opts.servedDir?.length ? { servedDirs: opts.servedDir } : {}),
+              ...(opts.closureAlignment === false ? { alignToLoadClosure: false } : {}),
               maxIndirections: effectiveMaxIndirections(opts.maxIndirections),
               approx: opts.approx,
               approxTimeoutSec: opts.approxTimeout,
@@ -564,6 +581,8 @@ program
               timeoutSec: opts.timeout,
               appPackages: opts.appPackages,
               ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              ...(opts.servedDir?.length ? { servedDirs: opts.servedDir } : {}),
+              ...(opts.closureAlignment === false ? { alignToLoadClosure: false } : {}),
               maxScopePackages: effectiveMaxScopePackages(opts.maxScopePackages),
               maxIndirections: effectiveMaxIndirections(opts.maxIndirections),
               contextLines: opts.context,
@@ -597,6 +616,8 @@ program
           deployment: opts.deployment ?? 'self-hosted',
           ...(opts.hostOs ? { hostOs: opts.hostOs } : {}),
           ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              ...(opts.servedDir?.length ? { servedDirs: opts.servedDir } : {}),
+              ...(opts.closureAlignment === false ? { alignToLoadClosure: false } : {}),
         });
       } catch (err) {
         logger.warn(`exposure checks skipped: ${(err as Error).message}`);
@@ -612,6 +633,8 @@ program
         const allSpecs = await loadSpecsFromPath(opts.specs);
         const scripts = await analyzeScriptContexts(projectPath, allSpecs, {
           ...(opts.runtimeScripts?.length ? { runtimeScripts: opts.runtimeScripts } : {}),
+              ...(opts.servedDir?.length ? { servedDirs: opts.servedDir } : {}),
+              ...(opts.closureAlignment === false ? { alignToLoadClosure: false } : {}),
           installed: new Set(report.findings.map((f) => f.package)),
         });
         let exposure = attachScriptContexts(report, scripts, allSpecs);

@@ -229,6 +229,18 @@ OPÇÕES
                              "managed" marca como não-exposto um advisory que afeta
                              apenas self-hosting; nunca é inferido do código.
   --host-os <so>             windows | linux | macos — SO do host de produção.
+  --no-closure-alignment     NÃO entrega ao grafo de chamadas e ao taint os arquivos
+                             que o load closure encontrou carregados (aliases,
+                             condições de exports/imports, fonte de workspace não
+                             compilado, alvos de import() por padrão, scripts
+                             iniciados por URL, arquivos copiados e servidos).
+                             Ligado por padrão; desligar só remove arquivos,
+                             arestas e raízes.
+  --served-dir <caminho...>  Diretórios que um backend serve ALÉM da saída do
+                             build (ex.: public/vendor servido por um servidor
+                             Go). Os arquivos são seguidos como arquivos
+                             copiados; um pacote que eles importam, ou citam por
+                             um caminho node_modules/<pkg>, conta como carregado.
   --runtime-scripts <nome...> Scripts do package.json que rodam EM PRODUÇÃO (um
                              servidor próprio, `npm run serve`): o arquivo de
                              entrada deles entra como entry point do app. Todo

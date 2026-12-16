@@ -36,6 +36,57 @@ describe('DrizzleRepo over pglite (real SQL)', () => {
     await t.close();
   });
 
+  it('listProjects lastAnalysis: null when none, running while any runs, else the newest one\'s outcome', async () => {
+    const p = await t.repo.upsertProject('demo', '/tmp/demo');
+    const other = await t.repo.upsertProject('other', '/tmp/other');
+    const of = async (id: string) => (await t.repo.listProjects()).find((x) => x.id === id)!.lastAnalysis;
+    expect(await of(p.id)).toBeNull();
+
+    const a1 = await t.repo.createAnalysis(p.id, 'lodash');
+    expect((await of(p.id))!.status).toBe('running');
+    await t.repo.completeAnalysis(a1, report([finding('CVE-A', 'unknown', null)]));
+    expect((await of(p.id))!.status).toBe('done');
+
+    // A second package analysis still running: the project reads running, though a1 is done.
+    const a2 = await t.repo.createAnalysis(p.id, 'axios');
+    expect((await of(p.id))!.status).toBe('running');
+    await t.repo.failAnalysis(a2, 'boom');
+    const last = (await of(p.id))!;
+    expect(last.status).toBe('failed');
+    expect(Number.isNaN(Date.parse(last.at))).toBe(false);
+    // Another project's analyses never leak in.
+    expect(await of(other.id)).toBeNull();
+  });
+
+  it('deleteProjects removes the named projects with everything under them, reports what went, and spares the rest', async () => {
+    const a = await t.repo.upsertProject('a', '/tmp/a');
+    const b = await t.repo.upsertProject('b', '/tmp/b');
+    const keep = await t.repo.upsertProject('keep', '/tmp/keep');
+    const mk = async (pid: string, log: string) => {
+      const id = await t.repo.createAnalysis(pid, 'lodash', undefined, log);
+      await t.repo.completeAnalysis(id, report([finding('CVE-X', 'unknown', null), finding('CVE-Y', 'reachable', 'no-path')]));
+    };
+    await mk(a.id, 'a1.ndjson');
+    await mk(a.id, 'a2.ndjson');
+    await mk(keep.id, 'k1.ndjson');
+
+    const ghost = '00000000-0000-4000-8000-000000000000';
+    const removed = await t.repo.deleteProjects([a.id, b.id, ghost, a.id]);
+    const byName = new Map(removed.map((r) => [r.name, r]));
+    expect([...byName.keys()].sort()).toEqual(['a', 'b']);
+    expect(byName.get('a')).toMatchObject({ id: a.id, rootPath: '/tmp/a', analyses: 2, findings: 4 });
+    expect(byName.get('a')!.logNames.sort()).toEqual(['a1.ndjson', 'a2.ndjson']);
+    expect(byName.get('b')).toMatchObject({ analyses: 0, findings: 0, logNames: [] });
+
+    const left = await t.repo.listProjects();
+    expect(left.map((p) => p.name)).toEqual(['keep']);
+    // The survivor keeps its findings; the deleted project's are gone with the cascade.
+    expect(await t.repo.listVulnerabilities(keep.id)).toHaveLength(2);
+    expect(await t.repo.listVulnerabilities(a.id)).toHaveLength(0);
+    expect(await t.repo.deleteProjects([])).toEqual([]);
+    expect(await t.repo.deleteProjects([ghost])).toEqual([]);
+  });
+
   it('listProjects confirmedCount counts only reachable/used-in-app + reaches', async () => {
     const p = await t.repo.upsertProject('demo', '/tmp/demo');
     const analysisId = await t.repo.createAnalysis(p.id, 'lodash');
@@ -201,6 +252,13 @@ describe('DrizzleRepo over pglite (real SQL)', () => {
     expect(by.get('IMG')?.exposure).toBe('not-exposed');
     expect(by.get('PLAIN')?.exposure).toBeNull();
     expect((await t.repo.getFinding(by.get('IMG')!.findingId))?.exposure).toEqual(exposure);
+  });
+
+  it('servedDirs defaults to empty and round-trips', async () => {
+    const p = await t.repo.upsertProject('served', '/tmp/served');
+    expect((await t.repo.getProject(p.id))?.servedDirs).toEqual([]);
+    await t.repo.setServedDirs(p.id, ['public/vendor', 'static']);
+    expect((await t.repo.getProject(p.id))?.servedDirs).toEqual(['public/vendor', 'static']);
   });
 
   it('runtimeScripts defaults to empty and round-trips', async () => {

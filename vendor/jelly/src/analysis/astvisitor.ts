@@ -788,6 +788,10 @@ export function visit(ast: File, op: Operations) {
                                 case "ExportDefaultSpecifier": // example: export x from "m"
                                     const from = isExportDefaultSpecifier(spec) ? getExportVar("default") : node.source ? getExportVar(spec.local.name) : vp.identVar(spec.local, path);
                                     solver.addSubsetConstraint(from, vp.objPropVar(op.exportsObjectToken, getExportName(spec.exported)));
+                                    if (node.source) // fork delta (--resolution-map): the same re-export from every mapped module
+                                        for (const m2 of op.mappedModules({spec: node.source.value}))
+                                            solver.addSubsetConstraint(vp.objPropVar(a.canonicalizeToken(new NativeObjectToken("exports", m2)), isExportDefaultSpecifier(spec) ? "default" : spec.local.name),
+                                                vp.objPropVar(op.exportsObjectToken, getExportName(spec.exported)));
                                     break;
                                 case "ExportNamespaceSpecifier": // example: export * as x from "m"
                                     f.warnUnsupported(spec); // TODO: ExportNamespaceSpecifier, see https://babeljs.io/docs/en/babel-plugin-proposal-export-namespace-from
@@ -797,9 +801,10 @@ export function visit(ast: File, op: Operations) {
                     break;
                 case "ExportAllDeclaration": // example: export * from "m"
                     const m = op.loadModule("module", path.node.source.value, vp.nodeVar(path.node), path);
-                    if (m instanceof ModuleInfo) {
-                        const t = a.canonicalizeToken(new NativeObjectToken("exports", m));
-                        solver.addForAllObjectPropertiesConstraint(t, TokenListener.EXPORT_BASE, path.node, (prop: string) => // TODO: only exporting explicitly defined properties, not unknown computed
+                    // fork delta (--resolution-map): the mapped modules are re-exported like the resolved one
+                    for (const mm of [...(m instanceof ModuleInfo ? [m] : []), ...op.mappedModules({spec: path.node.source.value}).filter(x => x !== m)]) {
+                        const t = a.canonicalizeToken(new NativeObjectToken("exports", mm));
+                        solver.addForAllObjectPropertiesConstraint(t, TokenListener.EXPORT_BASE, mm === m ? path.node : path.node.source, (prop: string) => // TODO: only exporting explicitly defined properties, not unknown computed
                             solver.addSubsetConstraint(solver.varProducer.objPropVar(t, prop), solver.varProducer.objPropVar(op.exportsObjectToken, prop)));
                     }
                     break;

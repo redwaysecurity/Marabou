@@ -65,6 +65,7 @@ program
     .option("-m, --callgraph-html <file>", "save call graph as HTML file")
     .option("-j, --callgraph-json <file>", "save call graph as JSON file")
     .option("--dataflow-json <file>", "save value-flow graph as JSON file")
+    .option("--resolution-map <file>", "JSON file with additional module resolutions (see misc/resolutionmap.ts)")
     .option("--parse-cache <directory>", "cache parsed+desugared ASTs in this directory")
     .option("--parse-cache-max-mb <mb>", "evict least-recently-used AST cache entries above this size", parsePositiveInt)
     .option("-s, --soundness <file>", "compare with dynamic call graph")

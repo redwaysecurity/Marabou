@@ -792,6 +792,8 @@ export function probeVisitors(names: Set<string>, out: FileProbe): Record<string
 const DYNAMIC_MEMBER_CALL_RE = /\]\s*\(/;
 const EVAL_LIKE_RE = /\beval\s*\(|\bnew\s+Function\b|(?<![\w$.])Function\s*\(/;
 const EXPORT_ALL_RE = /\bexport\s*\*\s*(?:as\s+\w+\s+)?from\s*['"]([^'"]+)['"]/g;
+/** `export { a, b as c } from 'x'` — a named re-export (a `type` one is erased and does not count). */
+const EXPORT_NAMED_FROM_RE = /\bexport\s*\{[^}]*\}\s*from\s*['"]([^'"]+)['"]/g;
 const ANY_IMPORT_RE = /\bimport\s+[^'";]*?from\s*['"]([^'"]+)['"]|\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 /**
@@ -809,6 +811,11 @@ export function probeByRegex(code: string, names: Set<string>, out: FileProbe): 
   let m: RegExpExecArray | null;
   EXPORT_ALL_RE.lastIndex = 0;
   while ((m = EXPORT_ALL_RE.exec(code)) !== null) out.exportAllFrom.push(m[1]!);
+  EXPORT_NAMED_FROM_RE.lastIndex = 0;
+  while ((m = EXPORT_NAMED_FROM_RE.exec(code)) !== null) {
+    out.reexportFrom.push(m[1]!);
+    (out.opaque[m[1]!] ?? (out.opaque[m[1]!] = [])).push('unparsed');
+  }
   // Unparsed: how its imports are used is unknown, so every one is opaque.
   ANY_IMPORT_RE.lastIndex = 0;
   while ((m = ANY_IMPORT_RE.exec(code)) !== null) {

@@ -37,6 +37,7 @@ exports.options = {
     callgraph: false,
     callgraphJson: undefined,
     dataflowJson: undefined,
+    resolutionMap: undefined,
     parseCache: undefined,
     parseCacheMaxMB: undefined,
     tokensJson: undefined,

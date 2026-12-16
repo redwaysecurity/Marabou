@@ -100,14 +100,29 @@ export interface RunJellyOptions {
    * written by Jelly, so the CALLER owns the directory and its cleanup.
    */
   dataflowJsonPath?: string;
+  /**
+   * Module resolutions the load closure made that Jelly's Node-like resolver would
+   * not (aliases, extra `exports`/`imports` conditions, the source of an unbuilt
+   * workspace member) and the files a non-literal `import()`/`require()` can name
+   * (fork flag `--resolution-map`). Added to Jelly's own resolution, never
+   * replacing it. Absolute, canonical paths.
+   */
+  resolutionMap?: { imports: Record<string, Record<string, string[]>>; sites: Record<string, Record<string, string[]>> };
   /** Hard wall-clock cap for the subprocess in ms (safety net). */
   killAfterMs?: number;
   /** Abort the run: kills the whole Jelly process group (jelly + approx child). */
   signal?: AbortSignal;
 }
 
+/** Is there anything in the map worth a file and a flag? */
+export function hasResolutions(m: RunJellyOptions['resolutionMap']): boolean {
+  return !!m && (Object.keys(m.imports).length > 0 || Object.keys(m.sites).length > 0);
+}
+
 /** Scratch output paths for a Jelly run. */
 interface JellyPaths {
+  /** The resolution map written for this run, when there is one. */
+  mapPath?: string;
   cgPath: string;
   vulnPath: string;
   matchesPath: string;
@@ -162,6 +177,7 @@ export function buildJellyArgs(opts: RunJellyOptions, prefixArgs: string[], p: J
     '--skip-tests',
   ];
   if (opts.dataflowJsonPath) args.push('--dataflow-json', opts.dataflowJsonPath);
+  if (p.mapPath) args.push('--resolution-map', p.mapPath);
   if (opts.timeoutSec) args.push('--timeout', String(opts.timeoutSec));
   if (opts.maxIndirections !== undefined) args.push('--max-indirections', String(opts.maxIndirections));
   if (opts.approx) args.push('--approx');
@@ -263,7 +279,9 @@ async function runJellyAttempt(
     // analysis than the call graph we end up returning.
     if (opts.dataflowJsonPath) await fs.rm(opts.dataflowJsonPath, { force: true }).catch(() => {});
 
-    const args = buildJellyArgs(opts, inv.prefixArgs, { cgPath, vulnPath, matchesPath, reachPath });
+    const mapPath = hasResolutions(opts.resolutionMap) ? path.join(workdir, 'resolution-map.json') : undefined;
+    if (mapPath) await fs.writeFile(mapPath, JSON.stringify(opts.resolutionMap), 'utf8');
+    const args = buildJellyArgs(opts, inv.prefixArgs, { cgPath, vulnPath, matchesPath, reachPath, ...(mapPath ? { mapPath } : {}) });
     const env = jellyChildEnv(Boolean(opts.approx));
 
     // The exact command line is the single most useful thing in the log: it lets

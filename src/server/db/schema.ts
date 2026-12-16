@@ -85,6 +85,12 @@ export const projects = pgTable('projects', {
    */
   runtimeScripts: jsonb('runtime_scripts').$type<string[]>().notNull().default([]),
   /**
+   * Project-relative directories a backend serves BEYOND the build output
+   * (`--served-dir`). The load closure follows their files; a package they
+   * import or name by a `node_modules` path counts as loaded. Empty by default.
+   */
+  servedDirs: jsonb('served_dirs').$type<string[]>().notNull().default([]),
+  /**
    * How the app is deployed, for advisories that affect self-hosted deployments
    * only: NULL = `self-hosted` (the conservative default), or `managed`. Declared
    * by the user, never inferred. `hostOs` is the production host's OS, when known.

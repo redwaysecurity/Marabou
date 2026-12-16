@@ -1,5 +1,8 @@
 import { jellyBasedir } from '../jelly/basedir.js';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import { hasResolutions } from '../jelly/adapter.js';
 import * as SolverMod from '@cs-au-dk/jelly/lib/analysis/solver.js';
 import { analyzeFiles } from '@cs-au-dk/jelly/lib/analysis/analyzer.js';
 import {
@@ -147,7 +150,17 @@ function taxonomyName(platform: Platform | undefined): string {
  * `error` so callers keep every advisory `unknown` (never a false "safe").
  */
 export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisResult> {
+  let mapDir: string | undefined;
+  try {
+    return await analyzeTaintInner(input, (dir) => void (mapDir = dir));
+  } finally {
+    if (mapDir) await fs.rm(mapDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function analyzeTaintInner(input: TaintRunInput, ownDir: (dir: string) => void): Promise<TaintAnalysisResult> {
   const pt = phaseTimer('taint-internal');
+  let mapDir: string | undefined;
   try {
     // In FUSED mode the fixpoint is already solved and these globals would only
     // configure an analysis that never runs — worse, resetting the tracked modules
@@ -168,6 +181,16 @@ export async function analyzeTaint(input: TaintRunInput): Promise<TaintAnalysisR
       // analyses. Set explicitly because `options` is a process-wide singleton.
       options.objSpread = true;
       options.proto = true;
+      // The same module resolutions pass 1 ran with, or this solve follows fewer
+      // imports than the call graph did. Always assigned: `options` is a singleton.
+      (options as { resolutionMap?: string }).resolutionMap = undefined;
+      if (hasResolutions(input.resolutionMap)) {
+        mapDir = await fs.mkdtemp(join(os.tmpdir(), 'marabou-taint-map-'));
+        const mapPath = join(mapDir, 'resolution-map.json');
+        await fs.writeFile(mapPath, JSON.stringify(input.resolutionMap), 'utf8');
+        (options as { resolutionMap?: string }).resolutionMap = mapPath;
+        ownDir(mapDir);
+      }
       resolveBaseDir();
       setDefaultTrackedModules(undefined);
       setPatternProperties(new Set());

@@ -28,6 +28,7 @@ describe('classifySinkRuntimes', () => {
   let dir: string;
   beforeAll(async () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-rt-'));
+    await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ dependencies: { next: '15.0.0' } }));
     // A Next.js page: getServerSideProps (server) + default component (client).
     await fs.writeFile(
       path.join(dir, 'page.tsx'),
@@ -84,6 +85,57 @@ describe('classifySinkRuntimes', () => {
     );
     const rt = await classifySinkRuntimes([{ file: path.join('pages', 'api', 'render.ts'), line: 3 }], dir);
     expect(rt).toEqual(['server']);
+  });
+});
+
+describe('classifySinkRuntimes: a server convention is read from the PROJECT-RELATIVE path, per framework', () => {
+  const roots: string[] = [];
+  afterAll(async () => {
+    for (const r of roots) await fs.rm(r, { recursive: true, force: true });
+  });
+  const component = ['import _ from "lodash";', 'export default function View() {', '  return _.template(location.hash);', '}'].join('\n');
+  const helper = ['import _ from "lodash";', 'export function render(x) {', '  return _.template(x);', '}'].join('\n');
+  async function project(under: string, deps: Record<string, string>, files: Record<string, string>): Promise<string> {
+    const tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'marabou-rtp-')));
+    roots.push(tmp);
+    const root = path.join(tmp, under);
+    for (const [f, c] of Object.entries({ ...files, 'package.json': JSON.stringify({ dependencies: deps }) })) {
+      await fs.mkdir(path.dirname(path.join(root, f)), { recursive: true });
+      await fs.writeFile(path.join(root, f), c);
+    }
+    return root;
+  }
+
+  it('a checkout under a directory named "server" does not make every file server code', async () => {
+    const root = await project('server/shop', { 'react-dom': '18.0.0' }, { 'src/View.tsx': component });
+    expect(await classifySinkRuntimes([{ file: 'src/View.tsx', line: 3 }], root)).toEqual(['client']);
+  });
+
+  it('…nor does a checkout under pages/api', async () => {
+    const root = await project('pages/api/shop', { 'react-dom': '18.0.0' }, { 'src/View.tsx': component });
+    expect(await classifySinkRuntimes([{ file: 'src/View.tsx', line: 3 }], root)).toEqual(['client']);
+  });
+
+  it('a folder named server/ in a plain SPA is not a convention: the runtime is not decided', async () => {
+    const root = await project('shop', { 'react-dom': '18.0.0' }, { 'src/server/client.ts': helper, 'src/server/View.tsx': component });
+    expect(await classifySinkRuntimes([{ file: 'src/server/client.ts', line: 3 }, { file: 'src/server/View.tsx', line: 3 }], root)).toEqual(['unknown', 'client']);
+  });
+
+  it('a Remix folder route (routes/x/route.tsx) keeps its default export a client component', async () => {
+    const root = await project('shop', { '@remix-run/react': '2.0.0' }, { 'app/routes/dash/route.tsx': component });
+    expect(await classifySinkRuntimes([{ file: 'app/routes/dash/route.tsx', line: 3 }], root)).toEqual(['client']);
+  });
+
+  it('Nuxt server/ and SvelteKit lib/server are server code', async () => {
+    const nuxt = await project('shop', { nuxt: '3.0.0' }, { 'server/api/x.ts': component });
+    expect(await classifySinkRuntimes([{ file: 'server/api/x.ts', line: 3 }], nuxt)).toEqual(['server']);
+    const kit = await project('shop', { '@sveltejs/kit': '2.0.0' }, { 'src/lib/server/db.ts': helper });
+    expect(await classifySinkRuntimes([{ file: 'src/lib/server/db.ts', line: 3 }], kit)).toEqual(['server']);
+  });
+
+  it('Next.js proxy.ts and instrumentation.ts are server code, through the shared matcher', async () => {
+    const root = await project('shop', { next: '16.0.0' }, { 'proxy.ts': helper, 'src/instrumentation.ts': helper, 'src/store/middleware.ts': helper });
+    expect(await classifySinkRuntimes([{ file: 'proxy.ts', line: 3 }, { file: 'src/instrumentation.ts', line: 3 }, { file: 'src/store/middleware.ts', line: 3 }], root)).toEqual(['server', 'server', 'unknown']);
   });
 });
 

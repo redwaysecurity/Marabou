@@ -996,11 +996,10 @@ export function FindingDetail() {
               )}
               {finding.taint.status === 'reaches' && taintSinks.length > 0 ? (
                 <>
-                  {finding.taint.sources.length > 0 && (
-                    <div className="muted small" style={{ marginBottom: 6, overflowWrap: 'anywhere' }}>
-                      Source: {finding.taint.sources.join('; ')}
-                    </div>
-                  )}
+                  {/* No flat "Source: a; b; c; …" line here: on a real app it is every
+                    * source the pass saw, repeated per site, and it pushed the sink cards —
+                    * what the reader triages — off the screen. Each sink's own flow starts
+                    * at ITS source. */}
                   {taintSinks.map((sink, si) => {
                     const expanded = expandedSinks.has(si);
                     const sinkFile = sink.file || sink.path[sink.path.length - 1]?.file || '';

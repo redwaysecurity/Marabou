@@ -52,6 +52,14 @@ export const createProject = (path: string, name?: string) =>
   postJson<Project>('/api/projects', { path, ...(name ? { name } : {}) });
 export const deleteProject = (id: string) =>
   req<void>(`/api/projects/${id}`, { method: 'DELETE' });
+export interface BulkDeleteResult {
+  deleted: Array<{ id: string; name: string; analyses: number; findings: number }>;
+  notFound: string[];
+  cancelledJobs: number;
+  logsDeleted: number;
+}
+/** Delete several projects in one action (all or none in the database). */
+export const deleteProjects = (ids: string[]) => postJson<BulkDeleteResult>('/api/projects/delete', { ids });
 /** Persist this project's approx budget; `null` restores the server default. */
 export const setApproxTimeout = (id: string, approxTimeoutSec: number | null) =>
   req<Project>(`/api/projects/${id}`, {
@@ -95,6 +103,14 @@ export const setDeployment = (id: string, patch: { deployment?: 'self-hosted' | 
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(patch),
+  });
+
+/** Directories a backend serves beyond the build output: followed by the load closure. Next analysis. */
+export const setServedDirs = (id: string, servedDirs: string[]) =>
+  req<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ servedDirs }),
   });
 
 /** package.json scripts that run in production: analysed as app runtime. Next analysis. */

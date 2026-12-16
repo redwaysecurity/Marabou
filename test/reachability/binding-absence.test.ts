@@ -173,6 +173,62 @@ describe('binding-absence: the edge cases of the approved design', () => {
     expect(blockerOf(r)).toContain('could not be parsed');
   });
 
+  it('10b. …and so does one that only RE-EXPORTS it by name (audit item 8)', () => {
+    const r = prove('call <axios>', {
+      'src/lib/http.js': "export { default as http } from 'axios';\nconst x = {{{ unparsable\n",
+      'src/use.js': "import { http } from './lib/http';\nhttp({ url: '/x' });",
+    });
+    expect(r.kind).toBe('blocked');
+    const probe = extractImports("export { a, b as c } from 'axios';\nexport type { T } from 'axios-types';\nexport * from 'follow-redirects';\nconst x = {{{ unparsable\n", new Set(['get'])).probe!;
+    expect(probe.reexportFrom).toEqual(['axios']);
+    expect(probe.exportAllFrom).toEqual(['follow-redirects']);
+  });
+
+  it('10c. a pattern ending in `.default` names the default export, which a default import calls without spelling it', () => {
+    const called = { 'a.js': "import axios from 'axios';\naxios({ url: '/x' });" };
+    // Alone (no `call <axios>` beside it), it used to be a NAME pattern: nobody spells `default`, so it was proved absent.
+    expect(prove('call <axios>.default', called).kind).toBe('blocked');
+    expect(prove(['call <axios>.default', 'call <axios>.request'], called).kind).toBe('blocked');
+    expect(prove('call <axios>.default', { 'a.js': "const axios = require('axios');\naxios({ url: '/x' });" }).kind).toBe('blocked');
+    expect(prove('call <axios>.default', { 'a.js': "const ax = require('axios');\nax.default({ url: '/x' });" }).kind).toBe('blocked');
+    // It is the module's binding called — the same answer as `call <axios>`, in both directions.
+    const unused = { 'a.js': "import axios from 'axios';\naxios.get('/x');", 'b.js': "export default function b() {}\nexport const c = require('./a').default;" };
+    expect(prove('call <axios>.default', unused)).toMatchObject({ kind: 'proven', by: 'binding-absence' });
+    expect(prove(['call <axios>', 'call <axios>.default'], unused)).toMatchObject({ kind: 'proven', by: 'binding-absence' });
+    // Every way the default export is reached is a BINDING the proof follows — it is decided, not ignored.
+    const reached: Record<string, string> = {
+      'the namespace member': "import * as ns from 'axios';\nns.default({ url: '/x' });",
+      'the namespace itself (CJS interop)': "import * as ns from 'axios';\nns({ url: '/x' });",
+      'a named import of default': "import { default as ax } from 'axios';\nax({ url: '/x' });",
+      'require().default, inline': "require('axios').default({ url: '/x' });",
+      'a destructured require': "const { default: ax } = require('axios');\nax({ url: '/x' });",
+      'an interop wrapper': "const ax = __importDefault(require('axios'));\n(0, ax.default)({ url: '/x' });",
+      'a string key': "const ax = require('axios');\nax['default']({ url: '/x' });",
+      'a dynamic import': "import('axios').then((m) => m.default({ url: '/x' }));",
+      'new': "import Axios from 'axios';\nnew Axios({});",
+      'a const alias': "import axios from 'axios';\nconst send = axios;\nsend({ url: '/x' });",
+      'a deep specifier of the package': "import axios from 'axios/dist/node/axios.cjs';\naxios({ url: '/x' });",
+    };
+    for (const [name, code] of Object.entries(reached)) expect(blockerOf(prove('call <axios>.default', { 'a.js': code })), name).toContain('is called');
+    const hidden: Record<string, string> = {
+      'a computed key': "const ax = require('axios');\nax[k]({ url: '/x' });",
+      'passed as a value': "import axios from 'axios';\nregister(axios);",
+      'exported': "import axios from 'axios';\nexport const client = axios;",
+      'reassigned': "let ax = require('axios');\nax = wrap(ax);\nax({});",
+      're-exported': "export { default } from 'axios';",
+    };
+    for (const [name, code] of Object.entries(hidden)) expect(prove('call <axios>.default', { 'a.js': code }).kind, name).toBe('blocked');
+    // A named export called is not the default export.
+    expect(prove('call <axios>.default', { 'a.js': "import { get } from 'axios';\nget('/x');" }).kind).toBe('proven');
+    // A deeper or wildcard path ending in `.default` is read by neither proof.
+    expect(prove('call <axios>.create().default', called).kind).toBe('not-applicable');
+    expect(prove('read <axios>**.default', called).kind).toBe('not-applicable');
+    // A member BEHIND the default export is an ordinary member name.
+    expect(prove('call <axios>.default.request', called).kind).toBe('proven');
+    // A rendered default export is found through the binding.
+    expect(prove('component <next/script>.default', { 'a.jsx': "import Script from 'next/script';\nexport default () => <Script src=\"/x.js\" />;" }, 'next').kind).toBe('blocked');
+  });
+
   it('11. shadowing: a local binding with the same name is not the import', () => {
     const r = prove('call <axios>', {
       'a.js': "import axios from 'axios';\nexport function f(axios) { return axios(1); }\naxios.get('/x');",

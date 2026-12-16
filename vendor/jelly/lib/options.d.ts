@@ -21,6 +21,7 @@ export declare const options: {
     callgraph: boolean;
     callgraphJson: string | undefined;
     dataflowJson: string | undefined;
+    resolutionMap: string | undefined;
     parseCache: string | undefined;
     parseCacheMaxMB: number | undefined;
     tokensJson: string | undefined;

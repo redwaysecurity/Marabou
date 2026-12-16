@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { findNextRootFiles } from './next-root-files.js';
 
 /**
  * Web meta-framework route discovery. Unlike a single-page app (one `createRoot`
@@ -111,7 +112,7 @@ async function someExists(projectPath: string, names: string[]): Promise<boolean
 /**
  * Enumerate Next.js route/entry files: everything under `pages/` and `app/`
  * (both `pages`/`app` router conventions, with the `src/` variants), plus
- * `middleware`. Includes `_app`/`_document` and API routes — over-approximating
+ * `middleware` / `proxy` and `instrumentation` (`next-root-files.ts`). Includes `_app`/`_document` and API routes — over-approximating
  * the entry set only ADDS reachability roots, which is sound.
  */
 export async function enumerateNextRoutes(projectPath: string): Promise<string[]> {
@@ -120,10 +121,8 @@ export async function enumerateNextRoutes(projectPath: string): Promise<string[]
     const dir = path.join(projectPath, d);
     if (await isDir(dir)) for (const f of await walkSourceFiles(dir)) out.add(f);
   }
-  for (const mw of ['middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js']) {
-    const p = path.join(projectPath, mw);
-    if (await exists(p)) out.add(p);
-  }
+  // Run by name, never imported: middleware / proxy and the instrumentation hooks.
+  for (const f of await findNextRootFiles(projectPath)) out.add(f.file);
   return [...out].sort();
 }
 

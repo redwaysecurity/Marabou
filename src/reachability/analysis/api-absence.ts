@@ -64,7 +64,10 @@ export function bindingPattern(pattern: string): BindingPattern | undefined {
   const m = /^(call|callR|component)\s+<([^<>*{}\s]+)>(?:\.([A-Za-z_$][\w$]*))?(?:\s|$)/.exec(pattern.trim());
   if (!m) return undefined;
   const kind = m[1]!;
-  const member = m[3];
+  // `<P>.default` is the module's default EXPORT — the module itself for this proof, which follows
+  // `m()`, `m.default()` and `<M />` alike. It is not a member called `default`: `import x from 'P';
+  // x()` and `<X />` never spell the word.
+  const member = m[3] === 'default' ? undefined : m[3];
   if (kind !== 'component' && member !== undefined) return undefined; // a member call is a NAME pattern
   return { spec: m[2]!, pkg: specPackage(m[2]!), shape: kind === 'component' ? 'render' : 'call', ...(member ? { member } : {}) };
 }
@@ -105,7 +108,8 @@ const IDENT = /^[A-Za-z_$][\w$]*$/;
  * The last member name of an access-path pattern, or `undefined` when the
  * pattern does not end in one. `call <joi>**.rename` → `rename`;
  * `call <joi>.default.object().rename` → `rename`; `read <x>.y [1,]` → `y`;
- * `call <pkg>` / `call <pkg>.f()` / `call <pkg>**` / `import <pkg>` → none.
+ * `call <pkg>` / `call <pkg>.f()` / `call <pkg>**` / `import <pkg>` /
+ * `call <pkg>.default` → none.
  */
 export function terminalMember(pattern: string): string | undefined {
   let p = pattern.trim();
@@ -122,6 +126,10 @@ export function terminalMember(pattern: string): string | undefined {
   const dot = accessPath.lastIndexOf('.');
   if (dot < 0) return undefined;
   const last = accessPath.slice(dot + 1);
+  // `.default` is the default EXPORT, not a name anybody spells: `import x from 'p'; x()` calls
+  // it, so a name scan would "prove" it absent. `call <P>.default` is a BINDING pattern
+  // (`bindingPattern`); a deeper or wildcard path ending there is read by neither proof.
+  if (last === 'default') return undefined;
   return IDENT.test(last) ? last : undefined;
 }
 

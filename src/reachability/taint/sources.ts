@@ -172,6 +172,9 @@ const WEB_SERVER_SOURCES: Array<{ base: string; chain: string[]; taxonomy: strin
   // Tied to a PARAMETER named `req`, like the Fastify fields below.
   { base: 'req', chain: ['url'], taxonomy: 'web-server:request', paramOnly: true },
   { base: 'req', chain: ['originalUrl'], taxonomy: 'web-server:request', paramOnly: true },
+  // Next.js middleware / proxy and route handlers that name the NextRequest `req`: `nextUrl` exists on nothing else.
+  { base: 'req', chain: ['nextUrl', 'searchParams'], taxonomy: 'web-server:request' },
+  { base: 'req', chain: ['nextUrl'], taxonomy: 'web-server:request' },
   // Next.js app router / Remix: the Web `Request`.
   { base: 'request', chain: ['nextUrl', 'searchParams'], taxonomy: 'web-server:request' },
   { base: 'request', chain: ['nextUrl'], taxonomy: 'web-server:request' },

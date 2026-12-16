@@ -65,6 +65,8 @@ export interface Project {
   maxScopePackages: number | null;
   /** package.json scripts analysed as app runtime (`runtime_scripts`); empty for a normal app. */
   runtimeScripts: string[];
+  /** Directories a backend serves beyond the build output (`served_dirs`); empty by default. */
+  servedDirs: string[];
   /** Declared deployment kind; null = self-hosted (the conservative default). */
   deployment: 'self-hosted' | 'managed' | null;
   /** `analyze` = run a Jelly pass per npm script that loads a vulnerable package; null = contexts only. */
@@ -90,6 +92,45 @@ export interface ProjectWithCounts extends Project {
   verdictCounts: { exploitable: number; reachable: number; unknown: number; notReachable: number };
   /** When the project was most recently scanned (null if never). */
   lastScannedAt: string | null;
+  /**
+   * The project's most recent package analysis, for the home page's collapsed row
+   * (null when none was ever started). `at` is when the newest one was created.
+   * `status` is `running` while ANY analysis of the project is queued or running —
+   * one deep-analyze is many package analyses, and the newest row alone would read
+   * `done` while its siblings still run — otherwise the newest one's outcome.
+   */
+  lastAnalysis: { at: string; status: LastAnalysisStatus } | null;
+}
+
+export type LastAnalysisStatus = 'done' | 'running' | 'failed';
+
+/** What deleting one project removed (see {@link Repo.deleteProjects}). */
+export interface DeletedProject {
+  id: string;
+  name: string;
+  rootPath: string;
+  analyses: number;
+  findings: number;
+  logNames: string[];
+}
+
+/** Fold a project's analyses, as (status, newest createdAt) groups, into {@link ProjectWithCounts.lastAnalysis}. PURE. */
+export function foldLastAnalysis(
+  groups: ReadonlyArray<{ status: string; newest: string | null }>,
+): ProjectWithCounts['lastAnalysis'] {
+  let at: string | null = null;
+  let latestStatus = '';
+  let active = false;
+  for (const g of groups) {
+    if (!g.newest) continue;
+    if (g.status === 'queued' || g.status === 'running') active = true;
+    if (at === null || g.newest > at) {
+      at = g.newest;
+      latestStatus = g.status;
+    }
+  }
+  if (at === null) return null;
+  return { at, status: active ? 'running' : latestStatus === 'error' ? 'failed' : 'done' };
 }
 
 /** A vulnerability's exploitability state in one scan (for scan-to-scan diffs). */
@@ -365,6 +406,13 @@ export interface Repo {
   getProject(id: string): Promise<Project | undefined>;
   listProjects(): Promise<ProjectWithCounts[]>;
   deleteProject(id: string): Promise<void>;
+  /**
+   * Delete several projects in ONE transaction — all of them or none. Returns one
+   * entry per project that existed (an unknown id is simply absent), with what
+   * went with it and the names of its analyses' debug-log files, which are files
+   * and so are the caller's to remove.
+   */
+  deleteProjects(ids: readonly string[]): Promise<DeletedProject[]>;
   /** Set the packages that are part of the app itself (see `Project.appPackages`). */
   setAppPackages(projectId: string, appPackages: string[]): Promise<void>;
   /** Set this project's approx budget in seconds; null restores the default. */
@@ -383,6 +431,8 @@ export interface Repo {
   setMaxScopePackages(projectId: string, maxScopePackages: number | null): Promise<void>;
   /** package.json scripts whose entries are app-runtime entries. See `Project.runtimeScripts`. */
   setRuntimeScripts(projectId: string, runtimeScripts: string[]): Promise<void>;
+  /** Directories a backend serves beyond the build output. See `Project.servedDirs`. */
+  setServedDirs(projectId: string, servedDirs: string[]): Promise<void>;
   /** Deployment kind and host OS for the exposure checks; null clears to the default. */
   setDeployment(projectId: string, deployment: 'self-hosted' | 'managed' | null): Promise<void>;
   setHostOs(projectId: string, hostOs: 'windows' | 'linux' | 'macos' | null): Promise<void>;
@@ -741,6 +791,10 @@ export class DrizzleRepo implements Repo {
     await this.db.update(projects).set({ runtimeScripts }).where(eq(projects.id, projectId));
   }
 
+  async setServedDirs(projectId: string, servedDirs: string[]): Promise<void> {
+    await this.db.update(projects).set({ servedDirs }).where(eq(projects.id, projectId));
+  }
+
   async setAppPackages(projectId: string, appPackages: string[]): Promise<void> {
     await this.db.update(projects).set({ appPackages }).where(eq(projects.id, projectId));
   }
@@ -748,6 +802,43 @@ export class DrizzleRepo implements Repo {
   async deleteProject(id: string): Promise<void> {
     // FK onDelete: 'cascade' removes scans/analyses/findings/triage (+events).
     await this.db.delete(projects).where(eq(projects.id, id));
+  }
+
+  async deleteProjects(ids: readonly string[]): Promise<DeletedProject[]> {
+    const wanted = [...new Set(ids)];
+    if (wanted.length === 0) return [];
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .select({ id: projects.id, name: projects.name, rootPath: projects.rootPath })
+        .from(projects)
+        .where(inArray(projects.id, wanted));
+      if (rows.length === 0) return [];
+      const found = rows.map((r) => r.id);
+      // Counted and collected BEFORE the rows go: the cascade below takes them.
+      const analysisRows = await tx
+        .select({ projectId: analyses.projectId, logPath: analyses.logPath })
+        .from(analyses)
+        .where(inArray(analyses.projectId, found));
+      const findingRows = await tx
+        .select({ projectId: findings.projectId, n: count() })
+        .from(findings)
+        .where(inArray(findings.projectId, found))
+        .groupBy(findings.projectId);
+      const findingsBy = new Map(findingRows.map((r) => [r.projectId, Number(r.n)]));
+      // FK onDelete: 'cascade' removes scans/analyses/findings/triage (+events) and project specs.
+      await tx.delete(projects).where(inArray(projects.id, found));
+      return rows.map((r) => {
+        const mine = analysisRows.filter((a) => a.projectId === r.id);
+        return {
+          id: r.id,
+          name: r.name,
+          rootPath: r.rootPath,
+          analyses: mine.length,
+          findings: findingsBy.get(r.id) ?? 0,
+          logNames: mine.map((a) => a.logPath).filter((n): n is string => Boolean(n)),
+        };
+      });
+    });
   }
 
   async listProjects(): Promise<ProjectWithCounts[]> {
@@ -791,6 +882,18 @@ export class DrizzleRepo implements Repo {
     const lastScannedByProject = new Map<string, string | null>();
     for (const s of scanRows) lastScannedByProject.set(s.projectId, toIso(s.lastScannedAt));
 
+    // Newest analysis per (project, status) — folded to "last analysis" per project.
+    const analysisRows = await this.db
+      .select({ projectId: analyses.projectId, status: analyses.status, newest: max(analyses.createdAt) })
+      .from(analyses)
+      .groupBy(analyses.projectId, analyses.status);
+    const analysisGroups = new Map<string, Array<{ status: string; newest: string | null }>>();
+    for (const a of analysisRows) {
+      let g = analysisGroups.get(a.projectId);
+      if (!g) analysisGroups.set(a.projectId, (g = []));
+      g.push({ status: a.status, newest: toIso(a.newest) });
+    }
+
     const countsByProject = new Map<string, Record<VexStatus, number>>();
     const verdictByProject = new Map<string, ProjectWithCounts['verdictCounts']>();
     for (const t of triageRows) {
@@ -824,6 +927,7 @@ export class DrizzleRepo implements Repo {
       confirmedCount: verdictByProject.get(r.id)?.exploitable ?? 0,
       verdictCounts: verdictByProject.get(r.id) ?? EMPTY_VERDICTS(),
       lastScannedAt: lastScannedByProject.get(r.id) ?? null,
+      lastAnalysis: foldLastAnalysis(analysisGroups.get(r.id) ?? []),
     }));
   }
 
@@ -1657,6 +1761,7 @@ function toProject(row: typeof projects.$inferSelect): Project {
     // `?? null` again: 0 means NO CAP and must survive the read.
     maxScopePackages: row.maxScopePackages ?? null,
     runtimeScripts: row.runtimeScripts ?? [],
+    servedDirs: row.servedDirs ?? [],
     deployment: (row.deployment as Project['deployment']) ?? null,
     hostOs: (row.hostOs as Project['hostOs']) ?? null,
     scriptAnalysis: row.scriptAnalysis === 'analyze' ? 'analyze' : null,

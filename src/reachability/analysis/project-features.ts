@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { ProjectFeature } from '../spec/schema.js';
+import { findNextRootFiles } from '../entrypoints/next-root-files.js';
 
 /**
  * Detect framework CONVENTIONS a project uses, for the spec `requiresFeature` gate.
@@ -20,7 +21,6 @@ export interface ProjectFeatures {
 }
 
 const SOURCE_EXT = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
-const MIDDLEWARE_FILES = ['middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js'];
 const APP_DIRS = ['app', 'src/app'];
 
 // Loose, over-detecting content signals (see over-approximation note above).
@@ -74,12 +74,7 @@ export async function detectProjectFeatures(
   const features = new Set<ProjectFeature>();
 
   // File-existence conventions (cheap, reliable).
-  for (const mw of MIDDLEWARE_FILES) {
-    if (await exists(path.join(projectPath, mw))) {
-      features.add('middleware');
-      break;
-    }
-  }
+  if ((await findNextRootFiles(projectPath)).some((f) => f.kind === 'middleware')) features.add('middleware');
   for (const d of APP_DIRS) {
     if (await isDir(path.join(projectPath, d))) {
       features.add('app-router');

@@ -74,6 +74,9 @@ import {GlobalState} from "./globalstate";
 import {DummyModuleInfo, FunctionInfo, ModuleInfo, normalizeModuleName} from "./infos";
 import logger from "../misc/logger";
 import {options} from "../options";
+import {getResolutionMap} from "../misc/resolutionmap";
+import {existsSync} from "fs";
+import {extname} from "path";
 import {isArrayIndex, Location, locationToString, locationToStringWithFile} from "../misc/util";
 import assert from "assert";
 import {
@@ -144,6 +147,59 @@ export class Operations {
             this.solver.addAccessPath(UnknownAccessPath.instance, v);
         }
         return v;
+    }
+
+    /**
+     * Fork delta (--resolution-map): the modules the caller's map adds for a request
+     * (`key.spec`) or for a non-literal load site (`key.site`) of the current module.
+     * Subject to the same basedir, extension and scope rules as any other module.
+     */
+    mappedModules(key: {spec: string} | {site: Node}): Array<ModuleInfo> {
+        const map = getResolutionMap();
+        if (!map)
+            return [];
+        const file = this.moduleInfo.getPath();
+        let targets: Array<string> | undefined;
+        if ("spec" in key)
+            targets = map.imports?.[file]?.[key.spec];
+        else {
+            const start = key.site.loc?.start;
+            targets = start ? map.sites?.[file]?.[`${start.line}:${start.column}`] : undefined;
+        }
+        if (!targets)
+            return [];
+        const res: Array<ModuleInfo> = [];
+        for (const t of targets) {
+            if (!t.startsWith(options.basedir) || t.endsWith(".d.ts") ||
+                ![".js", ".jsx", ".es", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"].includes(extname(t)) || !existsSync(t))
+                continue;
+            const m = this.a.reachedFile(t, false, this.moduleInfo, false);
+            if (!res.includes(m))
+                res.push(m);
+        }
+        return res;
+    }
+
+    /**
+     * Fork delta (--resolution-map): models the load of the mapped modules like 'loadModule' does
+     * for the module Jelly resolved itself (require edge, exports flow into the result).
+     */
+    private loadMapped(key: {spec: string} | {site: Node}, resultVar: ConstraintVar | undefined, path: NodePath, except?: ModuleInfo | DummyModuleInfo) {
+        const f = this.solver.fragmentState;
+        const reexport = isExportDeclaration(path.node);
+        for (const m of this.mappedModules(key)) {
+            if (m === except)
+                continue;
+            if (m.isIncluded) {
+                const fp = getEnclosingFunction(path)?.node;
+                const from = fp ? this.a.functionInfos.get(fp)! : this.moduleInfo;
+                f.registerRequireEdge(from, m);
+                if (!reexport)
+                    this.solver.addSubsetConstraint(this.solver.varProducer.objPropVar(this.a.canonicalizeToken(new NativeObjectToken("module", m)), "exports"), resultVar);
+            } else
+                this.solver.addAccessPath(IgnoredAccessPath.instance, resultVar, path.node, this.a.getEnclosingFunctionOrModule(path));
+            f.registerRequireCall(path.node, this.a.getEnclosingFunctionOrModule(path), m);
+        }
     }
 
     private getRequireHints(pars: NodePath): Array<string> | undefined {
@@ -226,6 +282,8 @@ export class Operations {
                 f.warnUnsupported(path.node, `Unhandled 'import'${this.a.patching ? " (no hints found)" : ""}`);
             for (const str of ss)
                 this.loadModule("module", str, v, path);
+            // whatever the hints say: the map holds a site only where the request is not a literal
+            this.loadMapped({site: path.node}, v, path);
             const promise = this.newPromiseToken(path.node);
             this.solver.addTokenConstraint(promise, this.expVar(path.node, path));
             this.solver.addSubsetConstraint(v, this.solver.varProducer.objPropVar(promise, PROMISE_FULFILLED_VALUES));
@@ -243,6 +301,7 @@ export class Operations {
                 f.warnUnsupported(path.node, `Unhandled 'require'${this.a.patching ? " (no hints found)" : ""}`);
             for (const str of ss)
                 this.loadModule("commonjs", str, resultVar, path);
+            this.loadMapped({site: path.node}, resultVar, path);
             return;
         }
 
@@ -818,6 +877,7 @@ export class Operations {
 
                 f.registerRequireCall(path.node, this.a.getEnclosingFunctionOrModule(path), m);
             }
+            this.loadMapped({spec: str}, resultVar, path, m);
         }
         return m;
     }

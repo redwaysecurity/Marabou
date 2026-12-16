@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "served_dirs" jsonb DEFAULT '[]'::jsonb NOT NULL;

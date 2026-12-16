@@ -28,6 +28,8 @@ export interface JobHooks {
 export interface Job {
   id: string;
   package: string;
+  /** The analysed project's root path — how a project's jobs are found again (`cancelForProject`). */
+  projectPath: string;
   status: JobStatus;
   /** All events emitted so far — replayed to late SSE subscribers. */
   events: JobEvent[];
@@ -66,6 +68,7 @@ export class JobQueue {
     const job: Job = {
       id: randomUUID(),
       package: params.package,
+      projectPath: params.projectPath,
       status: 'queued',
       events: [],
       emitter: new EventEmitter(),
@@ -107,6 +110,17 @@ export class JobQueue {
     this.emit(job, { type: 'done' });
     this.scheduleEviction(job.id);
     return true;
+  }
+
+  /**
+   * Cancel every running or queued job of one project (by its root path). Used
+   * when the project is deleted: its analyses' rows are about to go, and a fork
+   * left running would spend minutes on a result nothing can store.
+   */
+  cancelForProject(projectPath: string): number {
+    let n = 0;
+    for (const [id, job] of [...this.jobs]) if (job.projectPath === projectPath && this.cancel(id)) n++;
+    return n;
   }
 
   /**

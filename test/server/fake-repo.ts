@@ -5,6 +5,7 @@ import type { ReachabilityReport } from '../../src/reachability/index.js';
 import type { VulnerableFunctionSpec } from '../../src/reachability/index.js';
 import type {
   ActivityItem,
+  DeletedProject,
   DiffFinding,
   FindingDetail,
   FindingFlowGraph,
@@ -22,7 +23,7 @@ import type {
 } from '../../src/server/repo.js';
 import type { CodeVersion } from '../../src/server/code-version.js';
 import { buildWorkspaceTrend, type WorkspaceTrendPoint } from '../../src/server/workspace-trend.js';
-import { buildScanDiff, isConfirmedFinding, isStoredReviewFinding, mergeEffectiveSpecs } from '../../src/server/repo.js';
+import { buildScanDiff, foldLastAnalysis, isConfirmedFinding, isStoredReviewFinding, mergeEffectiveSpecs } from '../../src/server/repo.js';
 import {
   deriveVex,
   sinksOfTaint,
@@ -108,6 +109,7 @@ export class FakeRepo implements Repo {
       maxIndirections: null,
       maxScopePackages: null,
       runtimeScripts: [],
+      servedDirs: [],
       deployment: null,
       hostOs: null,
       scriptAnalysis: null,
@@ -162,6 +164,11 @@ export class FakeRepo implements Repo {
     if (p) this.projects.set(projectId, { ...p, hostOs });
   }
 
+  async setServedDirs(projectId: string, servedDirs: string[]): Promise<void> {
+    const p = this.projects.get(projectId);
+    if (p) this.projects.set(projectId, { ...p, servedDirs });
+  }
+
   async setRuntimeScripts(projectId: string, runtimeScripts: string[]): Promise<void> {
     const p = this.projects.get(projectId);
     if (p) this.projects.set(projectId, { ...p, runtimeScripts });
@@ -170,6 +177,25 @@ export class FakeRepo implements Repo {
   async setAppPackages(projectId: string, appPackages: string[]): Promise<void> {
     const p = this.projects.get(projectId);
     if (p) this.projects.set(projectId, { ...p, appPackages });
+  }
+
+  async deleteProjects(ids: readonly string[]): Promise<DeletedProject[]> {
+    const out: DeletedProject[] = [];
+    for (const id of new Set(ids)) {
+      const p = this.projects.get(id);
+      if (!p) continue;
+      const mine = [...this.analyses.values()].filter((a) => a.projectId === id);
+      out.push({
+        id,
+        name: p.name,
+        rootPath: p.rootPath,
+        analyses: mine.length,
+        findings: this.findings.filter((f) => f.projectId === id).length,
+        logNames: mine.map((a) => (a as any).logPath).filter((n): n is string => Boolean(n)),
+      });
+      await this.deleteProject(id);
+    }
+    return out;
   }
 
   async deleteProject(id: string): Promise<void> {
@@ -220,6 +246,11 @@ export class FakeRepo implements Repo {
         confirmedCount: verdictCounts.exploitable,
         verdictCounts,
         lastScannedAt: scanned ? new Date(scanned.createdAt).toISOString() : null,
+        lastAnalysis: foldLastAnalysis(
+          [...this.analyses.values()]
+            .filter((a) => a.projectId === p.id)
+            .map((a) => ({ status: (a as any).status ?? 'running', newest: new Date((a as any).createdAt ?? 0).toISOString() })),
+        ),
       };
     });
   }
@@ -405,6 +436,8 @@ export class FakeRepo implements Repo {
       projectId,
       scanId: scanId ?? this.scansOf(projectId)[0]?.id ?? null,
       package: pkg,
+      status: 'running',
+      createdAt: Date.now(),
       logPath: logPath ?? null,
       callGraph: null,
       flowGraph: null,
@@ -417,6 +450,7 @@ export class FakeRepo implements Repo {
   async completeAnalysis(analysisId: string, report: ReachabilityReport): Promise<void> {
     const a = this.analyses.get(analysisId);
     if (!a) return;
+    (a as any).status = 'done';
     a.callGraph = (report as { callGraph?: unknown }).callGraph ?? null;
     a.flowGraph = (report as { flowGraph?: unknown }).flowGraph ?? null;
     a.jellyStats = report.jelly;
@@ -461,8 +495,9 @@ export class FakeRepo implements Repo {
     }
   }
 
-  async failAnalysis(): Promise<void> {
-    /* no-op for tests */
+  async failAnalysis(analysisId?: string): Promise<void> {
+    const a = analysisId ? this.analyses.get(analysisId) : undefined;
+    if (a) (a as any).status = 'error';
   }
 
   async listVulnerabilities(

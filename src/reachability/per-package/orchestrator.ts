@@ -67,6 +67,10 @@ export interface PerPackageOptions {
   appPackages?: string[];
   /** package.json scripts that run in production: their entries join the app's (`--runtime-scripts`). */
   runtimeScripts?: string[];
+  /** Directories a backend serves beyond the build output (`--served-dir`): followed by the load closure. */
+  servedDirs?: string[];
+  /** `false` (`--no-closure-alignment`): the call graph does not get the load closure's files and resolutions. */
+  alignToLoadClosure?: boolean;
   approx?: boolean;
   /** Wall-clock budget (seconds) for the --approx pass before falling back. */
   approxTimeoutSec?: number;
@@ -142,6 +146,7 @@ async function exportSharedDataflow(
   includePackages: string[] | undefined,
   options: PerPackageOptions,
   progress: ProgressReporter,
+  resolutionMap?: { imports: Record<string, Record<string, string[]>>; sites: Record<string, Record<string, string[]>> },
 ): Promise<{ file: string; cleanup: () => Promise<void> } | undefined> {
   progress.phase(
     `Solving the value flow ONCE for the whole run${
@@ -166,6 +171,7 @@ async function exportSharedDataflow(
       entryFiles,
       vulnFile: [],
       dataflowJsonPath: file,
+      ...(resolutionMap ? { resolutionMap } : {}),
       ignoreDependencies: !includePackages?.length,
       ...(includePackages?.length ? { includePackages } : {}),
       ...(options.jellyBin ? { jellyBin: options.jellyBin } : {}),
@@ -364,7 +370,7 @@ export async function runPerPackageReachability(
     if (analysisEntries.length > 0) {
       // The walk also probes where the selected specs' member names are spelled
       // (the API-absence proof's evidence), once for every fork.
-      closure = await computeLoadClosure(analysisEntries, projectPath, { apiProbe: apiProbeFor(selected) });
+      closure = await computeLoadClosure(analysisEntries, projectPath, { apiProbe: apiProbeFor(selected), platform, hasRuntimeScripts: !!options.runtimeScripts?.length, ...(options.servedDirs?.length ? { servedDirs: options.servedDirs } : {}) });
       // Framework features are scanned from the same (identical) closure — compute
       // once here instead of re-reading it in every fork.
       projectFeatures = await detectProjectFeatures(projectPath, analysisEntries);
@@ -433,6 +439,7 @@ export async function runPerPackageReachability(
       ? {
           entryPoints,
           analysisEntries,
+          ...(closure && options.alignToLoadClosure !== false ? { alignment: closure.alignment } : {}),
           platform,
           installedVersions: Object.fromEntries(installedVersions),
           ...(closure
@@ -441,6 +448,8 @@ export async function runPerPackageReachability(
                   bounded: closure.bounded,
                   loadedPackages: [...closure.loadedPackages],
                   dynamicLoadBlockers: closure.dynamicLoadBlockers,
+                  ...(closure.bundleRuleOff ? { bundleRuleOff: closure.bundleRuleOff } : {}),
+                  ...(closure.boundedNote ? { boundedNote: closure.boundedNote } : {}),
                   unresolved: closure.unresolved,
                   unresolvedPackages: closure.unresolvedPackages,
                   frameworkRuntime: [...closure.frameworkRuntime],
@@ -569,7 +578,7 @@ export async function runPerPackageReachability(
     if (closure?.bounded && !closure.loadedPackages.has(pkg)) {
       childProgress.phase('never loaded by the app — not-reachable, proven statically (no analysis needed)');
       decided('never loaded by the app — not-reachable, proven by the static load closure (no Jelly run)');
-      return staticLoadNotReachableReport(pkg, projectPath, pkgSpecs, installed);
+      return staticLoadNotReachableReport(pkg, projectPath, pkgSpecs, installed, closure.boundedNote);
     }
 
     // Full analysis — forked so its Jelly memory is reclaimed on exit.
@@ -621,6 +630,7 @@ export async function runPerPackageReachability(
       // mergeReachabilityReports discards per-package call graphs — don't build them.
       skipCallGraph: true,
       networkSources: options.networkSources,
+      ...(options.alignToLoadClosure === false ? { alignToLoadClosure: false } : {}),
       ...(options.navigationSinks ? { navigationSinks: true } : {}),
       ...(options.storageSources ? { storageSources: true } : {}),
       entryPoints: options.entryPoints,
@@ -703,13 +713,20 @@ export async function runPerPackageReachability(
     // 16-package app. The solve is relocated, not saved; the point is that the
     // fixpoint no longer lives in the orchestrator's heap, which is where a large
     // app hits V8's cap and aborts the run.
+    // The same files and resolutions each fork's pass 1 ran with (`alignToLoadClosure`).
+    const aligned = precomputed.alignment;
+    const sharedFiles = aligned
+      ? [...new Set([...precomputed.analysisEntries, ...aligned.files, ...aligned.roots])]
+      : precomputed.analysisEntries;
+    const sharedMap = aligned ? { imports: aligned.imports, sites: aligned.sites } : undefined;
     const artifact = sharedDataflow
       ? await exportSharedDataflow(
           projectPath,
-          precomputed.analysisEntries,
+          sharedFiles,
           taintIncludePackages,
           options,
           progress,
+          sharedMap,
         )
       : undefined;
     progress.phase(
@@ -724,7 +741,8 @@ export async function runPerPackageReachability(
       merged.taint = await applyTaintPass(merged.findings, targets, merged.summary, {
         ...(artifact ? { dataflowArtifact: artifact.file } : {}),
         projectPath,
-        appFiles: precomputed.analysisEntries,
+        appFiles: sharedFiles,
+        ...(sharedMap ? { resolutionMap: sharedMap } : {}),
         platform,
         networkSources: options.networkSources ?? false,
         ...(options.navigationSinks ? { navigationSinks: true } : {}),
